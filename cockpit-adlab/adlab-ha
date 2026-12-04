@@ -1046,11 +1046,25 @@ def v_dc_restart(a, env):
     DsReplicaSync (WERR_GEN_FAILURE) until they expire or samba restarts (drill D9)."""
     dc = a["dc"]
     need_local_dc(dc)
+    # sync_from: the DC the rebuilt one joined through. Pull its domain + configuration NCs first,
+    # so this partner knows the NEW incarnation's machine account and NTDS settings. Without it a
+    # partner whose only inbound link is the rebuilt DC itself (dc2 <- dc1 inside a site) keeps the
+    # old account: each side then refuses the other (WERR_DS_DRA_ACCESS_DENIED) for good and
+    # failback never starts (S8 run s8-3, 2026-12-04).
+    synced = []
+    src = a.get("sync_from")
+    if src and src != dc:
+        if not re.match(r"^[A-Za-z0-9-]{1,15}$", src):
+            raise Refused("bad_request", "not a DC name: %r" % src)
+        base = ",".join("DC=" + p for p in conf()["realm"].lower().split("."))
+        for nc in (base, "CN=Configuration," + base):
+            rc, out, err = dc_auth_exec(dc, "samba-tool drs replicate %s %s '%s'" % (dc, src, nc), timeout=300)
+            synced.append({"nc": nc, "rc": rc, "out": (out or err).strip()[-200:]})
     rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
     if rc != 0:
         raise Refused("internal", "restart %s failed: %s" % (dc, (err or out).strip()[-200:]), True)
-    audit("dc_restart", dc=dc, reason=a.get("reason", ""))
-    return {"restarted": dc}
+    audit("dc_restart", dc=dc, reason=a.get("reason", ""), synced=synced)
+    return {"restarted": dc, "synced": synced}
 
 
 def v_dbcheck_backlinks(a, env):
