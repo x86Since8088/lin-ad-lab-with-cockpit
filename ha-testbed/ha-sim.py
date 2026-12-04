@@ -395,9 +395,13 @@ class Sim:
                     order = sorted([(d, h) for h, v in HOSTS.items() for d in v["dcs"] if d != dc],
                                    key=lambda x: x[0] in ("dc1", "dc3"))
                     for d, h in order:
-                        r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc},
-                                  epoch=self.st["epoch"], timeout=180)
-                        log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"))
+                        # sync_from: pull the new incarnation's account from the DC it joined through
+                        # first (s8-3: dc2 kept dc1's old account, dc1<->dc2 denied each other)
+                        r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc,
+                                                       "sync_from": via},
+                                  epoch=self.st["epoch"], timeout=900)
+                        log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"),
+                            synced=[(x["nc"][:20], x["rc"]) for x in (r3.get("result") or {}).get("synced", [])])
                         time.sleep(30)
                     # same-name rebuild leaves serverReferenceBL missing on the partners (S2 dbcheck)
                     for h in HOSTS:

@@ -103,6 +103,39 @@ class TestEpochs(Base):
         self.assertEqual(r["error"]["code"], "unsupported_schema")
 
 
+class TestRebuildRefresh(Base):
+    """s8-3 (2026-12-04): a partner refreshed after a same-name rebuild must first pull the new
+    incarnation's account from the DC it joined through, or dc1<->dc2 deny each other for good."""
+    def setUp(self):
+        super().setUp()
+        self.ran = []
+        self._run = ha.run
+        ha.run = lambda argv, timeout=60, inp=None: (self.ran.append(argv) or (0, "", ""))
+
+    def tearDown(self):
+        ha.run = self._run
+        super().tearDown()
+
+    def test_sync_from_pulls_domain_and_config_then_restarts(self):
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "reason": "refresh after dc1 rebuild", "sync_from": "dc1"}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.calls, ["samba-tool drs replicate dc3 dc1 'DC=ha,DC=test,DC=lab'",
+                                      "samba-tool drs replicate dc3 dc1 'CN=Configuration,DC=ha,DC=test,DC=lab'"])
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_without_sync_from_only_restarts(self):
+        self.place(2)
+        self.assertTrue(self.env("ha-dc-restart", {"dc": "dc3"}, epoch=2)["ok"])
+        self.assertEqual(self.calls, [])
+
+    def test_bad_sync_from_refused(self):
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1; rm -rf /"}, epoch=2)
+        self.assertEqual(r["error"]["code"], "bad_request")
+        self.assertEqual(self.calls, [])
+
+
 class TestSeize(Base):
     def proof(self, cls="down", **kw):
         p = {"lease": {"host": "adl-ha-a", "epoch": 2}, "takeover": "quorum", "classification": cls}
