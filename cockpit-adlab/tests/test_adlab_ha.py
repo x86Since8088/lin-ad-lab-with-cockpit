@@ -171,6 +171,40 @@ class TestRebuildRefresh(Base):
         self.assertEqual(r["result"]["synced"][-1]["rc"], 1)
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
 
+    def test_join_partner_gets_the_checks_without_pulls(self):
+        # review 2026-12-04: the DC the rebuilt one joined through (sync_from == itself) got none
+        seq = [["07e811ee"], []]
+        ha.stale_reps_from = lambda dc: seq.pop(0)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc3"}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.calls, ["samba-tool drs kcc dc3"] * 2)
+        self.assertTrue(r["result"]["complete"])
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_failed_alias_check_counts_as_unresolved(self):
+        seq = [None, []]
+        ha.unresolved_dsa_aliases = lambda dc: seq.pop(0)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
+        self.assertEqual(seq, [])
+        self.assertTrue(r["result"]["complete"])
+
+    def test_expired_waits_are_reported(self):
+        ha.unresolved_dsa_aliases = lambda dc: None
+        ha.stale_reps_from = lambda dc: ["07e811ee"]
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1", "budget_s": 0}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["result"]["complete"])
+        self.assertEqual(r["result"]["expired"], ["aliases", "repsFrom"])
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_complete_refresh(self):
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
+        self.assertEqual((r["result"]["complete"], r["result"]["expired"]), (True, []))
+
     def test_without_sync_from_only_restarts(self):
         self.place(2)
         self.assertTrue(self.env("ha-dc-restart", {"dc": "dc3"}, epoch=2)["ok"])
@@ -196,24 +230,47 @@ class TestRejoinNotStopped(Base):
         ha.run = self._run
         super().tearDown()
 
-    def flag(self, h):
-        ha.jwrite("placement.json", {"epoch": 4, "hash": h, "doc": {"rebuild": {"dc3": "class-B seized"}}})
+    def flag(self, h, flag="class-B seized [flag 1]"):
+        ha.jwrite("placement.json", {"epoch": 4, "hash": h, "doc": {"rebuild": {"dc3": flag}}})
 
     def test_flagged_dc_is_stopped(self):
         self.flag("h1")
         ha.hold_flagged_running()
         self.assertIn(["podman", "stop", "-t", "10", "dc3"], self.ran)
 
-    def test_rejoined_under_this_placement_is_left_running(self):
+    def test_rejoined_for_this_flag_is_left_running(self):
         self.flag("h1")
-        ha.jwrite("rejoined.json", {"dc3": "h1"})
+        ha.jwrite("rejoined.json", {"dc3": "class-B seized [flag 1]"})
         ha.hold_flagged_running()
         self.assertEqual(self.ran, [])
         self.assertEqual(ha.rebuild_pending(ha.jread("placement.json")), {})
 
-    def test_flagged_again_by_a_later_placement_is_stopped(self):
-        ha.jwrite("rejoined.json", {"dc3": "h1"})
-        self.flag("h2")
+    def test_rejoin_records_the_flag_it_answers(self):
+        self.flag("h1")
+        conf = ha.conf
+        ha.conf = lambda: dict(conf(), dc_network="dcnet", admin_pass_file="/x", dc_image="img")
+        try:
+            ha.v_dc_rejoin({"dc": "dc3", "peer_ip": "10.31.0.17"}, {})
+        finally:
+            ha.conf = conf
+        self.assertEqual(ha.jread("rejoined.json"), {"dc3": "class-B seized [flag 1]"})
+
+    def test_a_new_flag_is_stopped_again(self):
+        ha.jwrite("rejoined.json", {"dc3": "class-B seized [flag 1]"})
+        self.flag("h2", "class-B seized [flag 2]")
+        ha.hold_flagged_running()
+        self.assertIn(["podman", "stop", "-t", "10", "dc3"], self.ran)
+
+    def test_same_reason_flagged_again_after_clear_is_stopped(self):
+        # review 2026-12-04: the second flag gave the same placement document (same hash)
+        self.place(4)
+        self.env("ha-placement-apply", {"placement": {"rebuild": {"dc3": "USN rollback detected by adl-ha-b"}}}, epoch=5)
+        ha.jwrite("rejoined.json", {"dc3": "USN rollback detected by adl-ha-b"})
+        self.env("ha-placement-apply", {"placement": {"rebuild": {}}}, epoch=6)
+        self.assertEqual(ha.jread("rejoined.json"), {})
+        r = self.env("ha-placement-apply", {"placement": {"rebuild": {"dc3": "USN rollback detected by adl-ha-b"}}}, epoch=7)
+        self.assertTrue(r["ok"], r)
+        self.ran.clear()
         ha.hold_flagged_running()
         self.assertIn(["podman", "stop", "-t", "10", "dc3"], self.ran)
 

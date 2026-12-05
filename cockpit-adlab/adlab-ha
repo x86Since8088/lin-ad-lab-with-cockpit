@@ -636,6 +636,9 @@ def collect():
                 pass
             reps = timed("repl", repl_summary, dc) or []
             row["replication"] = reps
+            # samba answers LDAP only once a join has finished and samba started: the controller
+            # waits for this before it refreshes the partners of a rebuilt DC (review 2026-12-04)
+            row["ldap_up"] = timed("ldap", ldap_alive, dc, "127.0.0.1", 3)
             okt = [r["last_success"] for r in reps if r["last_success"]]
             if okt:
                 row["last_inbound_age_days"] = round((t - max(okt)) / 86400.0, 4)
@@ -764,6 +767,7 @@ def v_placement_apply(a, env):
         raise Refused("stale_epoch", "same epoch %d, different placement: two controllers?" % e)
     jwrite("placement.json", {"epoch": e, "hash": h, "doc": doc, "applied_at": now()})
     set_epoch(e)
+    prune_rejoined(doc.get("rebuild"))
     if a.get("lease"):
         store_lease(a["lease"])
     audit("placement_apply", epoch=e, hash=h[:12], writer=doc.get("sysvol_writer"))
@@ -1005,17 +1009,26 @@ def v_dc_remove_dead(a, env):
 
 
 def rebuild_pending(P):
-    """The placement's rebuild flags, minus DCs already rejoined under THIS placement. The
-    controller clears a flag only after the partner refresh (minutes after the rejoin), so
-    without this the watchdog stopped the freshly joining DC 5 s into its join; the half-
-    joined DC then crash-looped and was held for an operator (S8 run s8-4, 2026-12-04).
-    A later placement that flags the DC again has another hash, so it is stopped again."""
+    """The placement's rebuild flags, minus DCs already rejoined for THAT flag. Without this the
+    watchdog stopped the freshly joining DC 5 s into its join while the placement still flagged
+    it; the half-joined DC then crash-looped and was held for an operator (S8 run s8-4,
+    2026-12-04). rejoined.json keeps the flag text the rejoin answered (the controller makes each
+    flag unique), not the placement hash: a later flag for the same DC with the same reason gave
+    the same placement document, so the same hash, and was ignored (review 2026-12-04)."""
     rebuild = dict((P.get("doc", {}) or {}).get("rebuild") or {})
     done = jread("rejoined.json", {}) or {}
-    for dc, h in done.items():
-        if h and h == P.get("hash"):
+    for dc, flag in done.items():
+        if flag is not None and rebuild.get(dc) == flag:
             rebuild.pop(dc, None)
     return rebuild
+
+
+def prune_rejoined(rebuild):
+    """Forget the rejoins of DCs the placement no longer flags: a later flag then always holds."""
+    done = jread("rejoined.json", {}) or {}
+    keep = {dc: f for dc, f in done.items() if dc in (rebuild or {})}
+    if keep != done:
+        jwrite("rejoined.json", keep)
 
 
 def v_dc_rejoin(a, env):
@@ -1051,7 +1064,11 @@ def v_dc_rejoin(a, env):
     held.pop(dc, None)
     jwrite("held.json", held)
     rj = jread("rejoined.json", {}) or {}
-    rj[dc] = (jread("placement.json", {}) or {}).get("hash")
+    flag = (((jread("placement.json", {}) or {}).get("doc") or {}).get("rebuild") or {}).get(dc)
+    if flag is not None:
+        rj[dc] = flag            # the flag this rejoin answers (see rebuild_pending)
+    else:
+        rj.pop(dc, None)
     jwrite("rejoined.json", rj)
     starts = jread("starts.json", {}) or {}
     starts.pop(dc, None)        # a fresh incarnation: crash-loop count starts over
@@ -1116,51 +1133,72 @@ def v_dc_restart(a, env):
     DsReplicaSync (WERR_GEN_FAILURE) until they expire or samba restarts (drill D9)."""
     dc = a["dc"]
     need_local_dc(dc)
-    # sync_from: the DC the rebuilt one joined through. Pull its domain, configuration and DNS NCs first,
-    # so this partner knows the NEW incarnation's machine account and NTDS settings. Without it a
-    # partner whose only inbound link is the rebuilt DC itself (dc2 <- dc1 inside a site) keeps the
-    # old account: each side then refuses the other (WERR_DS_DRA_ACCESS_DENIED) for good and
-    # failback never starts (S8 run s8-3, 2026-12-04).
-    synced = []
+    # sync_from: the DC the rebuilt one joined through. Set, this is a refresh after a same-name
+    # rebuild: pull from it (unless this is it), wait for the DSA aliases and the KCC, then restart.
+    synced, expired = [], []
     src = a.get("sync_from")
-    if src and src != dc:
+    if src:
         if not re.match(r"^[A-Za-z0-9-]{1,15}$", src):
             raise Refused("bad_request", "not a DC name: %r" % src)
         base = ",".join("DC=" + p for p in conf()["realm"].lower().split("."))
-        # the DNS zones too: the new incarnation's <DSA guid>._msdcs alias lives in ForestDnsZones, and
-        # without it the partner cannot even locate the rebuilt DC (WERR_FILE_NOT_FOUND, S8 s8-5)
-        for nc in (base, "CN=Configuration," + base, "DC=ForestDnsZones," + base, "DC=DomainDnsZones," + base):
-            rc, out, err = dc_auth_exec(dc, "samba-tool drs replicate %s %s '%s'" % (dc, src, nc), timeout=300)
-            synced.append({"nc": nc, "rc": rc, "out": (out or err).strip()[-200:]})
+        # One budget for the whole refresh, below the controller's call timeout (budget_s + 180 s
+        # there): the waits alone used to add up to more than it (review 2026-12-04).
+        t_end = now() + float(a.get("budget_s", 1200))
+
+        def left(cap):
+            return max(1, min(cap, t_end - now()))
+        # pull = False when this IS the DC the rebuilt one joined through (sync_from == dc): it
+        # already has the new incarnation's account and DNS records, but its replication service
+        # can keep the deleted old DSA in repsFrom like any other partner, so the alias and KCC
+        # checks below run on it too (review 2026-12-04: it got none of them).
+        pull = src != dc
+        if pull:
+            # the domain, configuration and DNS NCs first, so this partner knows the NEW
+            # incarnation's machine account and NTDS settings. Without it a partner whose only
+            # inbound link is the rebuilt DC itself (dc2 <- dc1 inside a site) keeps the old
+            # account: each side then refuses the other (WERR_DS_DRA_ACCESS_DENIED) for good (S8
+            # s8-3). The DNS zones too: the new incarnation's <DSA guid>._msdcs alias lives in
+            # ForestDnsZones; without it the partner cannot locate the rebuilt DC (S8 s8-5).
+            for nc in (base, "CN=Configuration," + base, "DC=ForestDnsZones," + base, "DC=DomainDnsZones," + base):
+                rc, out, err = dc_auth_exec(dc, "samba-tool drs replicate %s %s '%s'" % (dc, src, nc),
+                                            timeout=left(300))
+                synced.append({"nc": nc, "rc": rc, "out": (out or err).strip()[-200:]})
         # ... and only once every DSA's alias resolves here. The rebuilt DC registers its alias some
-        # time after its join, and reaches sync_from only by replication; a partner restarted before
-        # that keeps failing every pull from the rebuilt DC (WERR_FILE_NOT_FOUND) until its next
-        # restart (S8 s8-6: refresh 60 s after the rejoin, alias not on dc3 yet). Re-pull the
-        # forest DNS zone until it is there (bounded; the restart happens either way).
-        deadline = now() + float(a.get("alias_wait_s", 600))
+        # time after its join, and reaches the others only by replication; a partner restarted
+        # before that fails every pull from the rebuilt DC (WERR_FILE_NOT_FOUND) until its next
+        # restart (S8 s8-6). None (the check failed) counts as not yet resolved.
+        deadline = min(t_end, now() + float(a.get("alias_wait_s", 600)))
         missing = unresolved_dsa_aliases(dc)
-        while missing and now() < deadline:
+        while missing != [] and now() < deadline:
             _pause(15)
-            dc_auth_exec(dc, "samba-tool drs replicate %s %s 'DC=ForestDnsZones,%s'" % (dc, src, base), timeout=300)
+            if pull:
+                dc_auth_exec(dc, "samba-tool drs replicate %s %s 'DC=ForestDnsZones,%s'" % (dc, src, base),
+                             timeout=left(300))
             missing = unresolved_dsa_aliases(dc)
+        if missing != []:
+            expired.append("aliases")
         synced.append({"nc": "aliases", "rc": 0 if missing == [] else 1, "out": "unresolved: %s" % missing})
         # ... and only once this DC's KCC has replaced the old incarnation in its repsFrom. The
         # replication service loads its partners from repsFrom at start and keeps them: restarted
         # while repsFrom still named the rebuilt DC's DELETED NTDS Settings, it pulled from that
         # GUID's alias for good (WERR_FILE_NOT_FOUND; S8 s8-6 and s8-9, the aliases were fine).
-        deadline = now() + float(a.get("kcc_wait_s", 300))
+        deadline = min(t_end, now() + float(a.get("kcc_wait_s", 300)))
         while True:
-            dc_auth_exec(dc, "samba-tool drs kcc %s" % dc, timeout=120)
+            dc_auth_exec(dc, "samba-tool drs kcc %s" % dc, timeout=left(120))
             stale = stale_reps_from(dc)
             if stale == [] or now() >= deadline:
                 break
             _pause(15)
+        if stale != []:
+            expired.append("repsFrom")
         synced.append({"nc": "repsFrom", "rc": 0 if stale == [] else 1, "out": "stale sources: %s" % stale})
     rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
     if rc != 0:
         raise Refused("internal", "restart %s failed: %s" % (dc, (err or out).strip()[-200:]), True)
-    audit("dc_restart", dc=dc, reason=a.get("reason", ""), synced=synced)
-    return {"restarted": dc, "synced": synced}
+    # the restart happens either way (a refresh that waited in vain is still better than none),
+    # but the controller is told, and refreshes this partner again later
+    audit("dc_restart", dc=dc, reason=a.get("reason", ""), synced=synced, expired=expired)
+    return {"restarted": dc, "synced": synced, "complete": not expired, "expired": expired}
 
 
 def v_dbcheck_backlinks(a, env):
