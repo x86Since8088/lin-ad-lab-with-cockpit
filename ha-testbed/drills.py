@@ -387,9 +387,15 @@ def drill(name):
             (ha("adl-ha-a", "ha-status") or {}).get("result")) or dc1_hold_audit(t_on), 300, step=5)
         rb, t_rb = wait_for(lambda: [e for e in events_since(t0) if e["event"] == "rebuild_rejoin" and e.get("ok")], 900, step=10)
         s, t_back = wait_healthy(1500)
-        fin = snapshot()
-        all_home = sorted(fin["dcs"].get("dc1", {}).get("roles", [])) == sorted(
-            ["pdc", "rid", "schema", "naming", "infrastructure", "domaindns", "forestdns"])
+        # every role home, as dc1 itself sees it: bounded wait, since dc1's local view of the DNS
+        # partition roles (domaindns, forestdns) follows the failback's transfer by replication
+        # (s8-22 read it once, right after healthy, and failed; the transfer had been verified
+        # from dc3 and dc1 showed all seven roles shortly after)
+        seven = sorted(["pdc", "rid", "schema", "naming", "infrastructure", "domaindns", "forestdns"])
+        first_roles = sorted(snapshot()["dcs"].get("dc1", {}).get("roles", []))
+        home, t_home = wait_for(lambda: sorted(snapshot()["dcs"].get("dc1", {}).get("roles", [])) == seven or None,
+                                180, step=10)
+        all_home = bool(home)
         after = []
         for i in range(5):                       # users created on the rebuilt RID master
             n = "d7-after-%d-%d" % (int(now()), i)
@@ -400,7 +406,7 @@ def drill(name):
         record("D7", ok=cb_ok and bool(held) and bool(rb) and bool(s) and all_home and all(made) and all(after)
                and dupes == {"dc1": 0, "dc3": 0}, class_b_seized=cb_ok, dc1_held=bool(held), held_after_s=t_held,
                rebuilt=bool(rb), rebuild_after_s=t_rb, healthy_after=bool(s), healthy_after_s=t_back,
-               roles_home=all_home, users_during=sum(made), users_after=sum(after), duplicate_sids=dupes)
+               roles_home=all_home, roles_first=first_roles, roles_home_after_s=t_home, users_during=sum(made), users_after=sum(after), duplicate_sids=dupes)
     elif name == "D9":
         # snapshot-restore of ONE DC (dc4) = USN rollback: detect, quarantine, rebuild, lose nothing
         if not healthy(snapshot()):
