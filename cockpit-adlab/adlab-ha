@@ -1060,6 +1060,37 @@ def v_dc_rejoin(a, env):
     return {"rejoining": dc}
 
 
+STALE_REPS_PROBE = r"""
+import ldb
+from samba.samdb import SamDB
+from samba.ndr import ndr_unpack
+from samba.dcerpc import drsblobs, misc
+from samba.param import LoadParm
+from samba.auth import system_session
+lp = LoadParm(); lp.load_default()
+db = SamDB(url="/var/lib/samba/private/sam.ldb", session_info=system_session(), lp=lp)
+live = {str(ndr_unpack(misc.GUID, bytes(m["objectGUID"][0])))
+        for m in db.search(base=db.get_config_basedn(), expression="(objectClass=nTDSDSA)", attrs=["objectGUID"])}
+stale = set()
+for nc in db.search(base="", scope=ldb.SCOPE_BASE, attrs=["namingContexts"])[0]["namingContexts"]:
+    for v in db.search(base=str(nc), scope=ldb.SCOPE_BASE, attrs=["repsFrom"])[0].get("repsFrom", []):
+        g = str(ndr_unpack(drsblobs.repsFromToBlob, bytes(v)).ctr.source_dsa_obj_guid)
+        if g not in live:
+            stale.add(g)
+print("STALE " + " ".join(sorted(stale)) if stale else "STALE-NONE")
+"""
+
+
+def stale_reps_from(dc):
+    """GUIDs of source DSAs in dc's repsFrom (all NCs) that are no longer a live nTDSDSA, e.g. the
+    deleted NTDS Settings of a DC rebuilt under the same name. None if the probe failed."""
+    rc, out, err = run(["podman", "exec", "-i", dc, "python3", "-"], timeout=60, inp=STALE_REPS_PROBE)
+    last = (out or "").strip().splitlines()[-1:] or [""]
+    if rc != 0 or not last[0].startswith("STALE"):
+        return None
+    return [] if last[0] == "STALE-NONE" else last[0].split()[1:]
+
+
 def unresolved_dsa_aliases(dc):
     """DSA GUIDs in dc's configuration NC whose <guid>._msdcs.<realm> alias dc's own DNS does
     not resolve (dc's replication service locates every partner by that alias). None if the
@@ -1113,6 +1144,18 @@ def v_dc_restart(a, env):
             dc_auth_exec(dc, "samba-tool drs replicate %s %s 'DC=ForestDnsZones,%s'" % (dc, src, base), timeout=300)
             missing = unresolved_dsa_aliases(dc)
         synced.append({"nc": "aliases", "rc": 0 if missing == [] else 1, "out": "unresolved: %s" % missing})
+        # ... and only once this DC's KCC has replaced the old incarnation in its repsFrom. The
+        # replication service loads its partners from repsFrom at start and keeps them: restarted
+        # while repsFrom still named the rebuilt DC's DELETED NTDS Settings, it pulled from that
+        # GUID's alias for good (WERR_FILE_NOT_FOUND; S8 s8-6 and s8-9, the aliases were fine).
+        deadline = now() + float(a.get("kcc_wait_s", 300))
+        while True:
+            dc_auth_exec(dc, "samba-tool drs kcc %s" % dc, timeout=120)
+            stale = stale_reps_from(dc)
+            if stale == [] or now() >= deadline:
+                break
+            _pause(15)
+        synced.append({"nc": "repsFrom", "rc": 0 if stale == [] else 1, "out": "stale sources: %s" % stale})
     rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
     if rc != 0:
         raise Refused("internal", "restart %s failed: %s" % (dc, (err or out).strip()[-200:]), True)

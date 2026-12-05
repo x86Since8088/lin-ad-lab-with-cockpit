@@ -399,7 +399,7 @@ class Sim:
                         # first (s8-3: dc2 kept dc1's old account, dc1<->dc2 denied each other)
                         r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc,
                                                        "sync_from": via},
-                                  epoch=self.st["epoch"], timeout=900)
+                                  epoch=self.st["epoch"], timeout=1500)   # pulls + alias wait + KCC wait
                         log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"),
                             synced=[(x["nc"][:20], x["rc"]) for x in (r3.get("result") or {}).get("synced", [])])
                         time.sleep(30)
