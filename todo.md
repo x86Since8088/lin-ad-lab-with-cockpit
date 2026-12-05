@@ -150,6 +150,9 @@ until the stress program (design §12) passes and the owner reviews the results.
     classification fixed (design F11/F12): S1 ×10 samples `classify-1` 10/10 (median 60 s, tail 159 s) and, after the
     sam.ldb repsFrom read, `classify-2` 10/10 in 51–57 s. Testbed snapshot `ha-baseline` (2026-11-19). Next: full
     pass from `ha-baseline-bl` (`tb-reset.sh ha-baseline-bl && run-stress.sh stress-N`; `ha-baseline` carried backlink errors, F17), three clean passes in a row.
+  - 2026-12-04: passes 5, 6, 7 (2026-11-28 → 11-30) clean, 193/193 each; S8 (D7, D9) clean three runs in a row
+    (`s8-10..12`) after four rebuild fixes (F21, F22; PRs #75–#79). Results: `docs/design/HA-STRESS-RESULTS.md`.
+    Open before owner review: the code review's issues in the rebuild path (results §5), then S8 three times again.
   - Testbed gap: B's isolated edy has no DNS listener on sh0 (10.31.0.12) and A's DCs cannot reach A's edy (macvlan),
     so testbed DCs have no working forwarder. Not needed by the stress rows; fix with the edy-proxy-go dev session.
 - [ ] **Phase 4: edy controller** (edy-proxy-go session, not this repo; feature requests relayed 2026-11-11 to the
