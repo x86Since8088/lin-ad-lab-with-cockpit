@@ -203,8 +203,11 @@ def dc_auth(vm, dc, cmd, timeout=180):
 def dc1_hold_audit(since):
     """A's agent audit since `since`: dc1 held at boot or stopped for rebuild, and no start of
     dc1 before its rejoin. None until the rejoin is in the audit (then the verdict is final)."""
-    rc, out, err = rootjob("adlha-audit", "python3 -c 'import json,sys\nfor l in open(\"/var/lib/adlab/ha/audit.log\"):\n"
-                           "    e=json.loads(l)\n    if e[\"t\"] >= %f: print(json.dumps(e))' 2>/dev/null\n" % (since - 5),
+    # tolerant: the drill's hard power-off of A leaves a NUL-filled line in the log (s8-17); one
+    # bad line made the whole parse fail and the drill read "not held"
+    rc, out, err = rootjob("adlha-audit", "python3 -c 'import json\nfor l in open(\"/var/lib/adlab/ha/audit.log\", errors=\"replace\"):\n"
+                           "    try:\n        e=json.loads(l)\n    except ValueError:\n        continue\n"
+                           "    if isinstance(e, dict) and e.get(\"t\", 0) >= %f: print(json.dumps(e))' 2>/dev/null\n" % (since - 5),
                            vm="adl-ha-a", timeout=60)
     ev = []
     for l in out.splitlines():
