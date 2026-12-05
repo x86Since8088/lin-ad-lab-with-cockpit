@@ -109,13 +109,14 @@ class TestRebuildRefresh(Base):
     def setUp(self):
         super().setUp()
         self.ran = []
-        self._run, self._unres, self._pause = ha.run, ha.unresolved_dsa_aliases, ha._pause
+        self._run, self._unres, self._pause, self._stale = ha.run, ha.unresolved_dsa_aliases, ha._pause, ha.stale_reps_from
         ha.run = lambda argv, timeout=60, inp=None: (self.ran.append(argv) or (0, "", ""))
         ha.unresolved_dsa_aliases = lambda dc: []
+        ha.stale_reps_from = lambda dc: []
         ha._pause = lambda s: None
 
     def tearDown(self):
-        ha.run, ha.unresolved_dsa_aliases, ha._pause = self._run, self._unres, self._pause
+        ha.run, ha.unresolved_dsa_aliases, ha._pause, ha.stale_reps_from = self._run, self._unres, self._pause, self._stale
         super().tearDown()
 
     def test_sync_from_pulls_domain_config_and_dns_then_restarts(self):
@@ -125,7 +126,8 @@ class TestRebuildRefresh(Base):
         self.assertEqual(self.calls, ["samba-tool drs replicate dc3 dc1 'DC=ha,DC=test,DC=lab'",
                                       "samba-tool drs replicate dc3 dc1 'CN=Configuration,DC=ha,DC=test,DC=lab'",
                                       "samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'",
-                                      "samba-tool drs replicate dc3 dc1 'DC=DomainDnsZones,DC=ha,DC=test,DC=lab'"])
+                                      "samba-tool drs replicate dc3 dc1 'DC=DomainDnsZones,DC=ha,DC=test,DC=lab'",
+                                      "samba-tool drs kcc dc3"])
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
 
     def test_waits_for_the_rebuilt_dcs_alias_before_restarting(self):
@@ -136,14 +138,35 @@ class TestRebuildRefresh(Base):
         r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
         self.assertTrue(r["ok"], r)
         self.assertEqual(seq, [])
-        self.assertEqual(self.calls[-2:], ["samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'"] * 2)
-        self.assertEqual(r["result"]["synced"][-1]["rc"], 0)
+        self.assertEqual(self.calls[-3:-1], ["samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'"] * 2)
+        self.assertEqual(r["result"]["synced"][-2]["rc"], 0)
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
 
     def test_alias_wait_is_bounded(self):
         ha.unresolved_dsa_aliases = lambda dc: ["4a86ba58"]
         self.place(2)
         r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1", "alias_wait_s": 0}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["synced"][-2]["rc"], 1)
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_kcc_until_repsfrom_names_no_deleted_dsa(self):
+        # s8-9: restarted while repsFrom still named the old dc1's deleted NTDS Settings, the
+        # replication service pulled from that GUID for good
+        seq = [["07e811ee"], ["07e811ee"], []]
+        ha.stale_reps_from = lambda dc: seq.pop(0)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(seq, [])
+        self.assertEqual(self.calls.count("samba-tool drs kcc dc3"), 3)
+        self.assertEqual(r["result"]["synced"][-1]["rc"], 0)
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_kcc_wait_is_bounded(self):
+        ha.stale_reps_from = lambda dc: ["07e811ee"]
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1", "kcc_wait_s": 0}, epoch=2)
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["result"]["synced"][-1]["rc"], 1)
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
