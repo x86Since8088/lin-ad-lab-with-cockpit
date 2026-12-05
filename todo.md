@@ -93,6 +93,55 @@ open work appears. Memory only points here (`samba-ad-lab-todo`; incident record
   (269 passed / 1 failed) exactly as on current main. Either skip it when `os.geteuid() == 0`, or document the suite as
   non-root-only. As eddie: 273 passed.
 
+## Review, Windows test and demo (2026-12-05)
+
+Sources (outside the repo): `~/Documents/ClaudeSystem/adlab-review/REVIEW-2026-12-05.md` (§5 lists every recommendation),
+`WINDOWS-COMPAT-2026-12-05.md`, the demo in `~/Documents/ClaudeSystem/adlab-demo/` (`CAPABILITIES.md`, `chapters.md`) and the
+demo spec in `~/Documents/ClaudeSystem/cockpit-e2e/demo/`. Done in another session; nothing from it was committed. Windows
+VMs may be started and stopped for these items, never rebooted or reset to chase a fault.
+
+### Bugs (found while recording the demo)
+- [ ] **DNS page lists no SRV records** in `ad.edt1.lab` or `_msdcs`; `dns-records` probably lists only the zone apex.
+- [ ] **`client-onboard` IP collision:** it derives the IP from an index, so it can pick an address already in IPAM. Pick
+  a free address from IPAM instead.
+- [ ] **A slow helper (1–2+ min) shows only "Loading…"**, even after it times out. Show the timeout or error.
+- [ ] **Deleting a user needs the display name**, not the sAMAccountName.
+- [ ] **Escape does not close the New, Delete or Rename dialogs** (seen under Playwright; check with a real keyboard first).
+- [ ] **`gpo-unlink` logs "No GPO(s) linked" as an error** when there is nothing to unlink; treat it as a no-op.
+
+### Windows test failures
+- [ ] **Domain members do not get time from the DCs (MS-SNTP).** All three members are `NT5DS` but sit on the local CMOS
+  clock (leap indicator 3, peer `Pending`); plain NTP to dc1 works, so the signed path (chrony `ntp_signd`) fails. Needs
+  a `w32tm` debug trace as admin. Biggest Windows gap together with reverse DNS.
+- [ ] **Reverse DNS for the lab ranges leaks to the ISP:** PTR queries for 172.15.4.0/24 are forwarded upstream and come
+  back with AT&T names. Add reverse zones for 172.15.4.0/24 and 172.20.10.0/24 (or refuse RFC1918 PTRs upstream).
+- [ ] **ADWS (9389) is absent**, so `Get-ADUser`/`Get-ADDomain` and the RSAT AD module fail. Decide: document as a Samba
+  limit, or provide an ADWS stand-in.
+- [ ] **`DirectoryEntry` over 636 with the SSL flag returns "operations error"** on the member servers, while
+  `LdapConnection` Negotiate/Kerberos binds over 636 work. Find out why.
+- [ ] **The libvirt VM `w11client` presents as `WS2025-MEM2` and fails its secure channel** (Netlogon access denied,
+  gpupdate 1129); its own AD object `WIN11CLIENT` is orphaned. Rejoin needs domain credentials: **owner's step**. Then
+  remove the stale computer objects and DNS records (`win11client`/`ws2025-mem2` both at .51).
+
+### Review gaps (REVIEW §5; P1 first)
+- [ ] **P1 Prove GPO on a real Windows client** (`registry.pol` value, `GptTmpl.inf` right, startup script; `gpupdate`,
+  `gpresult`) and record it in `docs/reference/SYSVOL.md`. The Windows test already shows a new linked GPO applying on
+  two member servers.
+- [ ] **P1 Link the lab Windows GPO to a real OU** and remove the empty OUs (`OU=LabWorkstations`, `OU=WIn11`) and the
+  empty/orphan GPOs.
+- [ ] **P1 Cross-forest DNS:** conditional forwarder verbs; `domain-trust-create` sets them on both sides.
+- [ ] **P1 Clean up the 500 `stress-*` users** in `OU=adlab-stress` (owner's OK) and make `stress/60-stress.sh` clean up
+  after itself.
+- [ ] **P2 GPO authoring beyond ADMX `registry.pol`:** security templates, GPP, logon/startup scripts; link order,
+  enforced and block inheritance; an RSoP-like view.
+- [ ] **P2 DNS zone verbs:** zone create (with the reverse zones above), conditional forwarders, scavenging 7/7 days.
+- [ ] **P2 Sites and subnets** for 172.15.4.0/24 and 172.20.10.0/24.
+- [ ] **P2 Extra forests in the scripts:** sysvol, verify, agent, TLS and the `dc` enums iterate `list_domains()`.
+- [ ] **P2 New-forest wizard:** `domain-add` still needs ~8 manual steps (1.5–2.5 h).
+- [ ] **P2 Fine-grained password policies, an `ntp-check` verb, an LDAPS expiry alarm** (dc1's cert expires 2027-09-01).
+- [ ] **P3** functional level above 2008 R2 (find the real Samba ceiling), per-forest admin passwords, schema LDIF import,
+  `redircmp`/`redirusr` to lab OUs, decide on the child-domain-as-forest naming.
+
 ## HA: multi-host DCs (design: [docs/design/HA-MULTI-HOST.md](docs/design/HA-MULTI-HOST.md))
 
 Owner directive 2026-11-11: edt1 is the active host, mini-srv (later) is the passive failover host, DCs are balanced
@@ -172,6 +221,10 @@ until the stress program (design §12) passes and the owner reviews the results.
 
 ## Owner decisions
 
+- **From the 2026-12-05 review (REVIEW §6):** may the AD Recycle Bin be enabled (irreversible) and the lockout
+  threshold set from 0? May the 500 `stress-*` users and the empty OUs be deleted? Should extra forests be durable
+  (state mounts, supervised, in HA scope)? Is the cross-forest trust a real requirement? Which functional level should
+  be shown to Windows Server 2025? Which Windows VMs may be used for the GPO proof?
 - **HA tiebreaker (blocks Phase 6 only).** Owner 2026-11-11: "the other nodes that have to talk with trusted should have
   a vote". Counted one vote per failure domain (design §5.2), so automatic failover to mini-srv needs any voting edy node on
   a THIRD machine (cloud edge, SBC, another bare-metal host). Which one? Until then failover is manual-attest
