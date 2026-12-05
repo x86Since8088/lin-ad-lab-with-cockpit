@@ -1060,6 +1060,25 @@ def v_dc_rejoin(a, env):
     return {"rejoining": dc}
 
 
+def unresolved_dsa_aliases(dc):
+    """DSA GUIDs in dc's configuration NC whose <guid>._msdcs.<realm> alias dc's own DNS does
+    not resolve (dc's replication service locates every partner by that alias). None if the
+    check itself failed."""
+    realm = conf()["realm"].lower()
+    base = ",".join("DC=" + p for p in realm.split("."))
+    rc, out, err = dc_exec(dc, "ldbsearch -H /var/lib/samba/private/sam.ldb -b 'CN=Sites,CN=Configuration,%s' "
+                               "'(objectClass=nTDSDSA)' objectGUID 2>/dev/null | sed -n 's/^objectGUID: //p' | "
+                               "while read g; do host -t CNAME \"$g._msdcs.%s\" 127.0.0.1 >/dev/null 2>&1 || "
+                               "echo \"MISSING $g\"; done; echo CHECKED" % (base, realm), timeout=60)
+    if rc != 0 or "CHECKED" not in out:
+        return None
+    return [l.split()[1] for l in out.splitlines() if l.startswith("MISSING ")]
+
+
+def _pause(s):
+    time.sleep(s)
+
+
 def v_dc_restart(a, env):
     """Restart one local DC (samba). Used after a partner was rebuilt under the same name:
     samba's replication service keeps Kerberos tickets for the OLD incarnation and fails
@@ -1082,6 +1101,18 @@ def v_dc_restart(a, env):
         for nc in (base, "CN=Configuration," + base, "DC=ForestDnsZones," + base, "DC=DomainDnsZones," + base):
             rc, out, err = dc_auth_exec(dc, "samba-tool drs replicate %s %s '%s'" % (dc, src, nc), timeout=300)
             synced.append({"nc": nc, "rc": rc, "out": (out or err).strip()[-200:]})
+        # ... and only once every DSA's alias resolves here. The rebuilt DC registers its alias some
+        # time after its join, and reaches sync_from only by replication; a partner restarted before
+        # that keeps failing every pull from the rebuilt DC (WERR_FILE_NOT_FOUND) until its next
+        # restart (S8 s8-6: refresh 60 s after the rejoin, alias not on dc3 yet). Re-pull the
+        # forest DNS zone until it is there (bounded; the restart happens either way).
+        deadline = now() + float(a.get("alias_wait_s", 600))
+        missing = unresolved_dsa_aliases(dc)
+        while missing and now() < deadline:
+            _pause(15)
+            dc_auth_exec(dc, "samba-tool drs replicate %s %s 'DC=ForestDnsZones,%s'" % (dc, src, base), timeout=300)
+            missing = unresolved_dsa_aliases(dc)
+        synced.append({"nc": "aliases", "rc": 0 if missing == [] else 1, "out": "unresolved: %s" % missing})
     rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
     if rc != 0:
         raise Refused("internal", "restart %s failed: %s" % (dc, (err or out).strip()[-200:]), True)

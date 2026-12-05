@@ -109,11 +109,13 @@ class TestRebuildRefresh(Base):
     def setUp(self):
         super().setUp()
         self.ran = []
-        self._run = ha.run
+        self._run, self._unres, self._pause = ha.run, ha.unresolved_dsa_aliases, ha._pause
         ha.run = lambda argv, timeout=60, inp=None: (self.ran.append(argv) or (0, "", ""))
+        ha.unresolved_dsa_aliases = lambda dc: []
+        ha._pause = lambda s: None
 
     def tearDown(self):
-        ha.run = self._run
+        ha.run, ha.unresolved_dsa_aliases, ha._pause = self._run, self._unres, self._pause
         super().tearDown()
 
     def test_sync_from_pulls_domain_config_and_dns_then_restarts(self):
@@ -124,6 +126,26 @@ class TestRebuildRefresh(Base):
                                       "samba-tool drs replicate dc3 dc1 'CN=Configuration,DC=ha,DC=test,DC=lab'",
                                       "samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'",
                                       "samba-tool drs replicate dc3 dc1 'DC=DomainDnsZones,DC=ha,DC=test,DC=lab'"])
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_waits_for_the_rebuilt_dcs_alias_before_restarting(self):
+        # s8-6: the partner was restarted before the rebuilt DC's _msdcs alias had replicated
+        seq = [["4a86ba58"], ["4a86ba58"], []]
+        ha.unresolved_dsa_aliases = lambda dc: seq.pop(0)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(seq, [])
+        self.assertEqual(self.calls[-2:], ["samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'"] * 2)
+        self.assertEqual(r["result"]["synced"][-1]["rc"], 0)
+        self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
+
+    def test_alias_wait_is_bounded(self):
+        ha.unresolved_dsa_aliases = lambda dc: ["4a86ba58"]
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1", "alias_wait_s": 0}, epoch=2)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["result"]["synced"][-1]["rc"], 1)
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
 
     def test_without_sync_from_only_restarts(self):
