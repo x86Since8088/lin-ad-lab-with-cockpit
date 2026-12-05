@@ -127,7 +127,7 @@ SYSVOL_REPL = _ENV.get("ADLAB_SYSVOL_REPLICATE", "")
 SECRET_DIR = _ENV.get("ADLAB_SECRET_DIR", "")
 GPO_TEMPLATE_DIR = _ENV.get("ADLAB_GPO_TEMPLATE_DIR", GPO_TEMPLATE_DEFAULT)
 AUDIT_LOG = "/var/log/adlab-admin.log"
-VERSION = "1.22.0"
+VERSION = "1.22.1"
 
 
 def _require_config():
@@ -874,6 +874,40 @@ def parse_dns_query(text):
             recs.append({"name": name, "type": m.group(1),
                          "data": m.group(2), "ttl": int(m.group(3))})
     return recs
+
+def parse_dns_tree(text):
+    """dns-records walk output ("### NODE n" + samba-tool dns query per node)
+    -> (records with names relative to the zone, truncated, skipped nodes).
+    A node with both records and children is listed by its parent and again
+    by its own query; duplicates are dropped."""
+    recs, seen, skipped, truncated = [], set(), [], False
+    chunk, node = [], None
+
+    def flush():
+        if node is None:
+            return
+        for r in parse_dns_query("\n".join(chunk)):
+            n = r["name"]
+            if node != "@":
+                n = node if n == "@" else n + "." + node
+            r["name"] = n
+            k = (n.lower(), r["type"], r["data"])
+            if k not in seen:
+                seen.add(k)
+                recs.append(r)
+
+    for line in text.splitlines():
+        if line.startswith("### NODE "):
+            flush()
+            node, chunk = line[9:].strip(), []
+        elif line.startswith("### SKIP "):
+            skipped.append(line[9:].strip())
+        elif line.strip() == "### TRUNCATED":
+            truncated = True
+        else:
+            chunk.append(line)
+    flush()
+    return recs, truncated, skipped
 
 def parse_processes(text):
     procs = []
@@ -4207,13 +4241,44 @@ def v_dns_zones(a):
         raise Fail(err.strip() or out.strip())
     return {"server": d, "zones": parse_dns_zonelist(out)}
 
+# `samba-tool dns query ZONE @ ALL` lists only the zone's top level: a node
+# such as `_tcp` shows as "Children=4" with none of its records, so every SRV
+# record (`_ldap._tcp`, `_kerberos._tcp.<site>._sites`, `_msdcs`'s `dc`/`gc`/
+# `pdc` subtrees) was missing from the DNS page (demo 2026-12-05). This walks
+# the tree breadth-first in ONE exec (one authfile), marking each node's output
+# with "### NODE <name>"; parse_dns_tree joins the relative names.
+DNS_WALK_MAX = 400
+DNS_WALK_BODY = r"""(
+zone=%(zone)s; q=("@"); n=0
+while [ ${#q[@]} -gt 0 ] && [ $n -lt %(max)d ]; do
+  node=${q[0]}; q=("${q[@]:1}"); n=$((n+1))
+  out=$(samba-tool dns query 127.0.0.1 "$zone" "$node" ALL -A "$af" 2>&1); r=$?
+  if [ $r -ne 0 ]; then
+    [ "$node" = "@" ] && { printf '%%s\n' "$out" >&2; exit $r; }
+    echo "### SKIP $node"; continue
+  fi
+  echo "### NODE $node"; printf '%%s\n' "$out"
+  while IFS= read -r c; do
+    if [ "$node" = "@" ]; then q+=("$c"); else q+=("$c.$node"); fi
+  done < <(printf '%%s\n' "$out" | sed -n 's/^ *Name=\(..*\), Records=[0-9]*, Children=[1-9][0-9]*$/\1/p')
+done
+[ ${#q[@]} -gt 0 ] && echo "### TRUNCATED"
+exit 0
+)"""
+
 def v_dns_records(a):
     d = pdc_emulator()
-    rc, out, err = podman_auth(d, "samba-tool dns query 127.0.0.1 %s @ ALL"
-                               % shq(a["zone"]))
+    body = DNS_WALK_BODY % {"zone": shq(a["zone"]), "max": DNS_WALK_MAX}
+    rc, out, err = podman_auth_body(d, body, timeout=300)
     if rc != 0:
         raise Fail(err.strip() or out.strip())
-    return {"zone": a["zone"], "records": parse_dns_query(out)}
+    recs, truncated, skipped = parse_dns_tree(out)
+    res = {"zone": a["zone"], "records": recs}
+    if truncated:
+        res["truncated"] = True
+    if skipped:
+        res["skipped"] = skipped
+    return res
 
 DNS_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT"]
 
@@ -6099,20 +6164,88 @@ def v_client_list(a):
                      "state": ctr_state(n), "joined": n in accounts})
     return {"clients": rows}
 
+def _lab_used_ips():
+    """Addresses on the primary lab network that a new client must not take.
+
+    The client index alone is not enough (demo 2026-12-05): client11 derives
+    CLIENT_BASE+10 = .30, which is rdp1's, and podman refused the run with
+    "IPAM error: requested ip address ... is already allocated". Counted here:
+    every container on the network (a running one's address; a stopped one's
+    `--ip` from its create command, since it gets that address back on start),
+    the DC, RDP and CA ranges, the network/gateway/broadcast addresses, and
+    the A records in the AD zone (Windows VMs are not containers).
+    """
+    pre, net = PRIMARY_LAB["NET_PREFIX"], LAB["NET"]
+    used = {"%s.%d" % (pre, h) for h in (0, 1, 255)}
+    used |= {dc_ip(i) for i in range(1, LAB["DC_COUNT"] + 1)}
+    used |= {"%s.%d" % (pre, LAB["RDP_BASE"] + k) for k in range(LAB.get("RDP_COUNT", 0))}
+    used.add("%s.%d" % (pre, PKI_CA_IP_OFFSET))
+    rc, out, _ = RUN.run(["podman", "ps", "-a", "--filter", "network=" + net,
+                          "--format", "{{.Names}}"])
+    names = out.split() if rc == 0 else []
+    if names:
+        rc, out, _ = RUN.run(["podman", "inspect"] + names, timeout=60)
+        try:
+            for c in json.loads(out) if rc == 0 else []:
+                ip = (((c.get("NetworkSettings") or {}).get("Networks") or {})
+                      .get(net) or {}).get("IPAddress")
+                if ip:
+                    used.add(ip)
+                cmd = (c.get("Config") or {}).get("CreateCommand") or []
+                for k, w in enumerate(cmd):
+                    if w == "--ip" and k + 1 < len(cmd):
+                        used.add(cmd[k + 1])
+                    elif w.startswith("--ip="):
+                        used.add(w[5:])
+        except ValueError:
+            pass
+    try:
+        rc, out, _ = podman_auth(pdc_emulator(), "samba-tool dns query 127.0.0.1 %s @ A"
+                                 % shq(LAB["DOMAIN_DNS"]), timeout=60)
+        if rc == 0:
+            used |= {r["data"] for r in parse_dns_query(out) if r["type"] == "A"}
+    except Fail:
+        pass
+    return used
+
+
+def _free_client_ip(i, used):
+    """The index's own address when it is free, else the first free host
+    address from CLIENT_BASE upward (then below it)."""
+    pre, base = PRIMARY_LAB["NET_PREFIX"], LAB["CLIENT_BASE"]
+    order = [client_ip(i)] + ["%s.%d" % (pre, h) for h in
+                              list(range(base, 255)) + list(range(2, base))]
+    for ip in order:
+        if ip not in used and 1 < int(ip.rsplit(".", 1)[1]) < 255:
+            return ip
+    raise Fail("no free address left on %s.0/24" % pre)
+
+
 def v_client_onboard(a):
     """Create the next clientN container and join it — client onboarding."""
     i = LAB["CLIENT_COUNT"] + 1
     while ctr_state(client_name(i)) != "missing":
         i += 1
-    n, ip = client_name(i), client_ip(i)
+    n = client_name(i)
+    used = _lab_used_ips()
     pass_mount = LAB["ADMIN_PASS_FILE"] + ":/run/adminpass:ro"
-    rc, out, err = RUN.run([
-        "podman", "run", "-d", "--name", n, "--hostname", n,
-        "--network", LAB["NET"], "--ip", ip,
-        "--cap-add", "SYS_ADMIN", "--security-opt", "seccomp=unconfined",
-        "-v", pass_mount, LAB["IMG_CLIENT"]], timeout=120)
-    if rc != 0:
-        raise Fail(err.strip() or out.strip())
+    for _ in range(3):
+        ip = _free_client_ip(i, used)
+        rc, out, err = RUN.run([
+            "podman", "run", "-d", "--name", n, "--hostname", n,
+            "--network", LAB["NET"], "--ip", ip,
+            "--cap-add", "SYS_ADMIN", "--security-opt", "seccomp=unconfined",
+            "-v", pass_mount, LAB["IMG_CLIENT"]], timeout=120)
+        if rc == 0:
+            break
+        msg = err.strip() or out.strip()
+        if "already allocated" not in msg:
+            raise Fail(msg)
+        # Someone we could not see holds it: never reuse, try the next one.
+        used.add(ip)
+        RUN.run(["podman", "rm", "-f", n])
+    else:
+        raise Fail(msg)
     peer = dc_ip((i % LAB["DC_COUNT"]) + 1)
     rc2, out2, err2 = podman(n, ["/usr/local/sbin/edy-domain-install",
         "--role", "client", "--realm", LAB["REALM"],

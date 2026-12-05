@@ -101,8 +101,8 @@ demo spec in `~/Documents/ClaudeSystem/cockpit-e2e/demo/`. Done in another sessi
 VMs may be started and stopped for these items, never rebooted or reset to chase a fault.
 
 ### Bugs (found while recording the demo)
-- [ ] **DNS page lists no SRV records** in `ad.edt1.lab` or `_msdcs`; `dns-records` probably lists only the zone apex.
-- [ ] **`client-onboard` IP collision:** it derives the IP from an index, so it can pick an address already in IPAM. Pick
+- [x] **DNS page lists no SRV records** (fixed in 1.22.1: `dns-records` walks the tree) in `ad.edt1.lab` or `_msdcs`; `dns-records` probably lists only the zone apex.
+- [x] **`client-onboard` IP collision** (fixed in 1.22.1: picks a free address): it derives the IP from an index, so it can pick an address already in IPAM. Pick
   a free address from IPAM instead.
 - [ ] **A slow helper (1–2+ min) shows only "Loading…"**, even after it times out. Show the timeout or error.
 - [ ] **Deleting a user needs the display name**, not the sAMAccountName.
