@@ -18,10 +18,12 @@ controller and the peer while its clients may still reach it (split).
   ha-sim.py seize-class-b ROLE ACTOR REASON   operator class-B seize onto the standby (flags the
                                               home PDC DC for rebuild before it may return)
 """
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -35,6 +37,16 @@ TIMERS = {"prod": {"ttl_s": 60, "renew_s": 15, "grace_s": 300, "hold_s": 1800, "
           # same ratios, scaled so stress cycles take minutes (design §12)
           "stress": {"ttl_s": 20, "renew_s": 5, "grace_s": 30, "hold_s": 90, "sysvol_s": 60, "collect_s": 5,
                      "attest_max_s": 600, "hold_boot_s": 90}}
+
+
+JOIN_WAIT_S = 900          # a rejoined DC must answer LDAP with a replicated NC within this
+REFRESH_BUDGET_S = 1200    # one partner refresh (pulls + alias wait + KCC wait), agent side
+
+
+def new_flag(reason):
+    """A rebuild flag's text. Unique, so a host can tell this flag from an earlier one for the
+    same DC with the same reason (adlab-ha rejoined.json; review 2026-12-04)."""
+    return "%s [flag %s]" % (reason, uuid.uuid4().hex[:8])
 
 
 def now():
@@ -107,6 +119,7 @@ def own_host_report(host):
 class Sim:
     def __init__(self, timers):
         self.T = timers
+        self.mu = threading.Lock()   # lease_expires: the keepalive thread renews during a rebuild
         st = load()
         if st and st.get("timers") == timers:
             self.st = st
@@ -127,9 +140,32 @@ class Sim:
                 "rebuild": rebuild or {}}
 
     def lease(self, holder):
-        exp = now() + self.T["ttl_s"]
-        self.st["lease_expires"] = exp
-        return {"host": holder, "epoch": self.st["epoch"], "expires_at": exp, "ttl_s": self.T["ttl_s"]}
+        with self.mu:
+            exp = now() + self.T["ttl_s"]
+            self.st["lease_expires"] = exp
+            return {"host": holder, "epoch": self.st["epoch"], "expires_at": exp, "ttl_s": self.T["ttl_s"]}
+
+    @contextlib.contextmanager
+    def keepalive(self, hosts):
+        """Keep renewing the holder's lease while the loop is blocked in a long sequence (a
+        rebuild and its partner refresh take minutes). Without it the holder's lease lapsed and
+        the holder fenced itself mid-rebuild (review 2026-12-04)."""
+        stop = threading.Event()
+
+        def loop():
+            while not stop.wait(self.T["renew_s"]):
+                L = self.lease(self.st["holder"])
+                for h in hosts:
+                    r = call(h, "ha-lease-renew", {"lease": L}, timeout=15)
+                    if not r.get("ok"):
+                        log("renew_refused", host=h, err=r.get("error"), during="rebuild")
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join(30)
 
     def apply_placement(self, holder, writer_dc, hosts=None, rebuild=None):
         self.st["epoch"] += 1
@@ -260,13 +296,70 @@ class Sim:
             if not r.get("ok"):
                 if name in ("prepare", "fence"):
                     return False          # repeatable: retry next tick
-                log("failback_stalled", step=name)   # after transfer: roll forward only
+                log("failback_stalled", step=name)   # after transfer: roll forward only, retried
+                self.st["failback_resume"] = True
                 return False
         self.apply_placement(home, home_dc)
         r = call(away, "ha-unfence", {}, epoch=self.st["epoch"])
         log("failback_unfence", host=away, ok=r.get("ok"))
         self.st["mode"] = "healthy"
         self.st.pop("failed_from", None)
+        self.st.pop("failback_resume", None)
+        return True
+
+    # -- rebuild
+    def joined(self, dc, home):
+        """Has the rejoined DC finished its join? samba answers LDAP and at least one NC has
+        replicated in. (Was: a fixed 60 s, never checked; review 2026-12-04.)"""
+        s = call(home, "ha-status", timeout=30).get("result") or {}
+        row = [d for d in s.get("dcs", []) if d.get("name") == dc]
+        if not row:
+            return False
+        d = row[0]
+        return d.get("state") == "running" and bool(d.get("ldap_up")) and \
+            any(r.get("last_success") for r in d.get("replication") or [])
+
+    def refresh_partners(self):
+        """Refresh every partner of the rebuilt DC (st.refresh). A partner whose refresh failed or
+        came back incomplete (an expired wait, a busy host) stays on the list and is refreshed again
+        next tick; nothing else (failback included) runs until the list is empty."""
+        R = self.st["refresh"]
+        dc, home, via = R["dc"], R["home"], R["via"]
+        if not R.get("joined_at"):
+            deadline = now() + JOIN_WAIT_S
+            while not self.joined(dc, home):
+                if now() >= deadline:
+                    log("rebuild_join_unverified", dc=dc, waited_s=JOIN_WAIT_S)
+                    return False
+                time.sleep(15)
+            R["joined_at"] = now()
+            log("rebuild_joined", dc=dc, after_s=round(now() - R["since"], 1))
+            save(self.st)
+        left = []
+        for d, h in R["todo"]:
+            r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc, "sync_from": via,
+                                           "budget_s": REFRESH_BUDGET_S},
+                      epoch=self.st["epoch"], timeout=REFRESH_BUDGET_S + 180)
+            res = r3.get("result") or {}
+            log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"), complete=res.get("complete"),
+                expired=res.get("expired"), synced=[(x["nc"][:20], x["rc"]) for x in res.get("synced", [])])
+            if not (r3.get("ok") and res.get("complete")):
+                left.append([d, h])
+            time.sleep(30)
+        R["todo"] = left
+        R["rounds"] = R.get("rounds", 0) + 1
+        if left:
+            log("rebuild_refresh_incomplete", dc=dc, left=[d for d, _ in left], rounds=R["rounds"])
+            save(self.st)
+            return False
+        # same-name rebuild leaves serverReferenceBL missing on the partners (S2 dbcheck)
+        for h in HOSTS:
+            r4 = call(h, "ha-dbcheck-backlinks", {"dc": dc}, epoch=self.st["epoch"], timeout=300)
+            log("rebuild_dbcheck_backlinks", host=h, ok=r4.get("ok"), err=r4.get("error"),
+                result=(r4.get("result") or {}).get("checked"))
+        log("rebuild_done", dc=dc, took_s=round(now() - R["since"], 1), rounds=R["rounds"])
+        self.st.pop("refresh", None)
+        save(self.st)
         return True
 
     # -- operator requests (written by the CLI, consumed here: the loop owns the state)
@@ -301,7 +394,8 @@ class Sim:
                     seized=(r.get("result") or {}).get("seized"))
                 if r.get("ok"):
                     rb = dict((self.st.get("placement") or {}).get("rebuild") or {})
-                    rb[HOSTS[lost]["pdc_home"]] = "class-B %s seized onto %s at epoch %d" % (req["role"], HOSTS[surv]["pdc_home"], e)
+                    rb[HOSTS[lost]["pdc_home"]] = new_flag("class-B %s seized onto %s at epoch %d"
+                                                           % (req["role"], HOSTS[surv]["pdc_home"], e))
                     self.apply_placement(surv, self.st["placement"]["sysvol_writer"]["dc"], hosts=[surv], rebuild=rb)
         save(self.st)
 
@@ -351,14 +445,23 @@ class Sim:
                         self.st["attest"][att]["used"] = True
             # NO renewals while the holder is lost: the survivors' own lease record must lapse
         # USN rollback reported by a host -> flag that DC for rebuild (design §9 D9)
+        # Only while the holder is reachable: a placement sent while it is lost renewed the lost
+        # holder's lease on the survivor and moved the epoch past the lease epoch the seize proves,
+        # so every failover seize could then fail (review 2026-12-04). Flagged after failover.
         if self.st.get("placement"):
             rb0 = dict(self.st["placement"].get("rebuild") or {})
-            for h, s in statuses.items():
-                for d in (s or {}).get("dcs", []):
-                    if d.get("usn_rollback") and d["name"] not in rb0:
-                        rb0[d["name"]] = "USN rollback detected by %s" % h
-                        log("usn_rollback_flagged", dc=d["name"], host=h, usn=d.get("usn"))
-            if rb0 != (self.st["placement"].get("rebuild") or {}):
+            new = [(d["name"], h, d.get("usn")) for h, s in statuses.items() for d in (s or {}).get("dcs", [])
+                   if d.get("usn_rollback") and d["name"] not in rb0]
+            if new and self.st["holder"] not in reach:
+                if not self.st.get("usn_deferred"):
+                    log("usn_rollback_deferred", dcs=sorted(n for n, _, _ in new), why="holder lost")
+                    self.st["usn_deferred"] = True
+            elif new:
+                self.st.pop("usn_deferred", None)
+                for name, h, usn in new:
+                    if name not in rb0:
+                        rb0[name] = new_flag("USN rollback detected by %s" % h)
+                        log("usn_rollback_flagged", dc=name, host=h, usn=usn)
                 self.apply_placement(self.st["holder"], self.st["placement"]["sysvol_writer"]["dc"],
                                      hosts=[h for h in HOSTS if statuses.get(h)], rebuild=rb0)
         # rebuild flagged DCs (class-B seize, USN rollback) before anything else (design §4.2)
@@ -370,47 +473,50 @@ class Sim:
         calm = all(statuses.get(h) for h in HOSTS) and all(
             all(v.get("sh0_tcp_8444") for v in (statuses[h].get("peer_reach") or {}).values()) for h in HOSTS) \
             and self.st["mode"] in ("healthy", "degraded")
+        # a rebuilt DC's partner refresh that has not finished goes first (it survives a controller
+        # restart and is retried until every partner refreshed completely)
+        if self.st.get("refresh"):
+            if calm:
+                with self.keepalive(reach):
+                    self.refresh_partners()
+            else:
+                log("rebuild_refresh_deferred", dc=self.st["refresh"]["dc"], why="not calm")
+            save(self.st)
+            return
         todo = [dc for dc in rb if statuses.get(dc_host[dc])][:1] if calm else []
         if rb and not calm:
             log("rebuild_deferred", pending=sorted(rb), why="not calm (host unreachable or partition)")
         if todo:
-            for dc in todo:
-                home = dc_host[dc]
-                other = [h for h in HOSTS if h != home and statuses.get(h)]
-                if not other:
-                    continue
-                via = HOSTS[other[0]]["pdc_home"]
-                peer_ip = {"dc1": "10.31.0.17", "dc3": "10.31.0.33"}[via]
-                r1 = call(other[0], "ha-dc-remove-dead", {"dc": dc, "via": via}, epoch=self.st["epoch"], timeout=600)
-                log("rebuild_remove_dead", dc=dc, via=via, ok=r1.get("ok"), err=r1.get("error"))
-                if not r1.get("ok") and "not found" not in str(r1.get("error")).lower():
-                    continue
-                r2 = call(home, "ha-dc-rejoin", {"dc": dc, "peer_ip": peer_ip}, epoch=self.st["epoch"], timeout=600)
-                log("rebuild_rejoin", dc=dc, ok=r2.get("ok"), err=r2.get("error"))
-                if r2.get("ok"):
+            with self.keepalive(reach):
+                for dc in todo:
+                    home = dc_host[dc]
+                    other = [h for h in HOSTS if h != home and statuses.get(h)]
+                    if not other:
+                        continue
+                    via = HOSTS[other[0]]["pdc_home"]
+                    peer_ip = {"dc1": "10.31.0.17", "dc3": "10.31.0.33"}[via]
+                    r1 = call(other[0], "ha-dc-remove-dead", {"dc": dc, "via": via}, epoch=self.st["epoch"], timeout=600)
+                    log("rebuild_remove_dead", dc=dc, via=via, ok=r1.get("ok"), err=r1.get("error"))
+                    if not r1.get("ok") and "not found" not in str(r1.get("error")).lower():
+                        continue
+                    r2 = call(home, "ha-dc-rejoin", {"dc": dc, "peer_ip": peer_ip}, epoch=self.st["epoch"], timeout=600)
+                    log("rebuild_rejoin", dc=dc, ok=r2.get("ok"), err=r2.get("error"))
+                    if not r2.get("ok"):
+                        continue
+                    # the flag is answered: clear it now (a host that misses this placement still
+                    # leaves the joining DC alone, adlab-ha rejoined.json) and refresh the partners:
+                    # their samba caches tickets and repsFrom for the OLD incarnation (drill D9,
+                    # S8 F21). Rolling, one DC at a time, role holders last; the DC it joined
+                    # through too (it gets the checks without the pulls).
                     rb.pop(dc)
-                    # refresh partners: their samba caches tickets for the OLD incarnation (drill D9).
-                    # Rolling, one DC at a time, role holders last; give the new DC time to join first.
-                    time.sleep(60)
-                    order = sorted([(d, h) for h, v in HOSTS.items() for d in v["dcs"] if d != dc],
+                    self.apply_placement(self.st["holder"], self.st["placement"]["sysvol_writer"]["dc"],
+                                         hosts=[h for h in HOSTS if statuses.get(h)], rebuild=rb)
+                    order = sorted([[d, h] for h, v in HOSTS.items() for d in v["dcs"] if d != dc],
                                    key=lambda x: x[0] in ("dc1", "dc3"))
-                    for d, h in order:
-                        # sync_from: pull the new incarnation's account from the DC it joined through
-                        # first (s8-3: dc2 kept dc1's old account, dc1<->dc2 denied each other)
-                        r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc,
-                                                       "sync_from": via},
-                                  epoch=self.st["epoch"], timeout=1500)   # pulls + alias wait + KCC wait
-                        log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"),
-                            synced=[(x["nc"][:20], x["rc"]) for x in (r3.get("result") or {}).get("synced", [])])
-                        time.sleep(30)
-                    # same-name rebuild leaves serverReferenceBL missing on the partners (S2 dbcheck)
-                    for h in HOSTS:
-                        r4 = call(h, "ha-dbcheck-backlinks", {"dc": dc}, epoch=self.st["epoch"], timeout=300)
-                        log("rebuild_dbcheck_backlinks", host=h, ok=r4.get("ok"), err=r4.get("error"),
-                            result=(r4.get("result") or {}).get("checked"))
-            if rb != (self.st["placement"].get("rebuild") or {}):
-                self.apply_placement(self.st["holder"], self.st["placement"]["sysvol_writer"]["dc"],
-                                     hosts=[h for h in HOSTS if statuses.get(h)], rebuild=rb)
+                    self.st["refresh"] = {"dc": dc, "home": home, "via": via, "todo": order, "since": now(),
+                                          "rounds": 0}
+                    save(self.st)
+                    self.refresh_partners()
             save(self.st)
             return
         # failback with hysteresis
@@ -420,7 +526,10 @@ class Sim:
             away = statuses.get(self.st["holder"]) or {}
             away_pdc = [d["name"] for d in away.get("dcs", []) if "pdc" in d["roles"]]
             home_view_pdc = [d["name"] for d in (s or {}).get("dcs", []) if "pdc" in d["roles"]]
-            converged = self.st["mode"] == "degraded-split" or (away_pdc and not home_view_pdc)
+            # failback_resume: a failback that failed after its transfer has the roles home already
+            # (so it no longer looks converged); it is retried, roll-forward (review 2026-12-04)
+            converged = self.st["mode"] == "degraded-split" or (away_pdc and not home_view_pdc) \
+                or self.st.get("failback_resume")
             healthy = bool(s) and converged and all(
                 d["state"] == "running" and sum(r["failures"] for r in d["replication"]) == 0 for d in s["dcs"])
             if healthy:
