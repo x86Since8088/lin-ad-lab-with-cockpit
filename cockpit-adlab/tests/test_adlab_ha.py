@@ -205,6 +205,60 @@ class TestRebuildRefresh(Base):
         r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc1"}, epoch=2)
         self.assertEqual((r["result"]["complete"], r["result"]["expired"]), (True, []))
 
+    def verify_setup(self, fail_first):
+        """dc3 pulls domain + DNS NCs from dc1; the first `fail_first` syncs through dc3's own
+        service fail (WERR_FILE_NOT_FOUND)."""
+        self.alive = True
+        self._repl = ha.repl_summary
+        ha.repl_summary = lambda dc: [{"nc": n, "from": "dc1", "last_success": 1, "failures": 0}
+                                      for n in ("DC=ha,DC=test,DC=lab", "DC=ForestDnsZones,DC=ha,DC=test,DC=lab")] + \
+            [{"nc": "DC=ha,DC=test,DC=lab", "from": "dc4", "last_success": 1, "failures": 0}]
+        self.addCleanup(lambda: setattr(ha, "repl_summary", self._repl))
+        n = {"fail": fail_first}
+
+        def auth(dc, cmd, timeout=120):
+            self.calls.append(cmd)
+            if cmd.startswith("samba-tool drs replicate dc3 dc1") and n["fail"] > 0:
+                n["fail"] -= 1
+                return 1, "", "WERR_FILE_NOT_FOUND"
+            return 0, "", ""
+        ha.dc_auth_exec = auth
+
+    def restarts(self):
+        return self.ran.count(["podman", "restart", "-t", "10", "dc3"])
+
+    def test_verifies_pulls_from_the_rebuilt_dc_after_restart(self):
+        # s8-19: dc2's restarted service refused the DNS NCs from the new dc1 until restarted again
+        self.verify_setup(0)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc3", "rebuilt": "dc1"}, epoch=2)
+        self.assertTrue(r["result"]["complete"], r)
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual([c for c in self.calls if c.startswith("samba-tool drs replicate")],
+                         ["samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'",
+                          "samba-tool drs replicate dc3 dc1 'DC=ha,DC=test,DC=lab'"])
+
+    def test_refused_sync_restarts_again(self):
+        self.verify_setup(6)               # every sync of the first three attempts fails
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc3", "rebuilt": "dc1"}, epoch=2)
+        self.assertTrue(r["result"]["complete"], r)
+        self.assertEqual(self.restarts(), 2)
+        self.assertEqual(r["result"]["synced"][-1]["out"], "restarts 2, failing: []")
+
+    def test_still_refused_is_incomplete(self):
+        self.verify_setup(10 ** 6)
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "sync_from": "dc3", "rebuilt": "dc1", "restart_tries": 3}, epoch=2)
+        self.assertFalse(r["result"]["complete"])
+        self.assertIn("verify", r["result"]["expired"])
+        self.assertEqual(self.restarts(), 3)
+
+    def test_bad_rebuilt_refused(self):
+        self.place(2)
+        r = self.env("ha-dc-restart", {"dc": "dc3", "rebuilt": "dc1;x"}, epoch=2)
+        self.assertEqual(r["error"]["code"], "bad_request")
+
     def test_without_sync_from_only_restarts(self):
         self.place(2)
         self.assertTrue(self.env("ha-dc-restart", {"dc": "dc3"}, epoch=2)["ok"])

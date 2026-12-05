@@ -136,8 +136,8 @@ class TestRefresh(Base):
         self.answers["ha-status"] = [self.joined_status()]
         self.answers["ha-dc-restart"] = [{"ok": True, "result": {"complete": True}}]
         self.s.refresh_partners()
-        got = [(c[2]["dc"], c[2]["sync_from"]) for c in self.verbs("ha-dc-restart")]
-        self.assertEqual(got, [("dc2", "dc3"), ("dc4", "dc3"), ("dc3", "dc3")])
+        got = [(c[2]["dc"], c[2]["sync_from"], c[2]["rebuilt"]) for c in self.verbs("ha-dc-restart")]
+        self.assertEqual(got, [("dc2", "dc3", "dc1"), ("dc4", "dc3", "dc1"), ("dc3", "dc3", "dc1")])
 
     def test_incomplete_partner_is_refreshed_again(self):
         self.answers["ha-status"] = [self.joined_status()]
