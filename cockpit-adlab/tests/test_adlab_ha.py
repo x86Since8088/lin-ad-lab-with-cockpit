@@ -116,12 +116,14 @@ class TestRebuildRefresh(Base):
         ha.run = self._run
         super().tearDown()
 
-    def test_sync_from_pulls_domain_and_config_then_restarts(self):
+    def test_sync_from_pulls_domain_config_and_dns_then_restarts(self):
         self.place(2)
         r = self.env("ha-dc-restart", {"dc": "dc3", "reason": "refresh after dc1 rebuild", "sync_from": "dc1"}, epoch=2)
         self.assertTrue(r["ok"], r)
         self.assertEqual(self.calls, ["samba-tool drs replicate dc3 dc1 'DC=ha,DC=test,DC=lab'",
-                                      "samba-tool drs replicate dc3 dc1 'CN=Configuration,DC=ha,DC=test,DC=lab'"])
+                                      "samba-tool drs replicate dc3 dc1 'CN=Configuration,DC=ha,DC=test,DC=lab'",
+                                      "samba-tool drs replicate dc3 dc1 'DC=ForestDnsZones,DC=ha,DC=test,DC=lab'",
+                                      "samba-tool drs replicate dc3 dc1 'DC=DomainDnsZones,DC=ha,DC=test,DC=lab'"])
         self.assertIn(["podman", "restart", "-t", "10", "dc3"], self.ran)
 
     def test_without_sync_from_only_restarts(self):
