@@ -1127,6 +1127,43 @@ def _pause(s):
     time.sleep(s)
 
 
+def pulls_from(dc, rebuilt):
+    """NCs dc pulls from DC `rebuilt` (its repsFrom), None if unreadable."""
+    rows = repl_summary(dc)
+    if rows is None:
+        return None
+    return sorted({r["nc"] for r in rows if r.get("from") == rebuilt.lower()})
+
+
+def verify_pulls(dc, rebuilt, left, tries):
+    """After a restart: wait for samba, then sync every NC dc pulls from `rebuilt` through dc's
+    own replication service; restart dc again while it refuses (at most `tries` restarts in all,
+    within the budget). (True, restarts) or (failing NCs, restarts)."""
+    restarts = 1
+    while True:
+        up_by = now() + left(120)
+        while not ldap_alive(dc, "127.0.0.1", 3) and now() < up_by:
+            _pause(5)
+        bad = None
+        for attempt in range(3):              # a fresh service needs a moment to load partners
+            ncs = pulls_from(dc, rebuilt)
+            if ncs is None:
+                bad = ["(repsFrom unreadable)"]
+            else:
+                bad = [nc for nc in ncs if dc_auth_exec(dc, "samba-tool drs replicate %s %s '%s'" % (dc, rebuilt, nc),
+                                                        timeout=left(120))[0] != 0]
+            if not bad or left(1e9) <= 1:
+                break
+            _pause(10)
+        if not bad:
+            return True, restarts
+        if restarts >= tries or left(1e9) <= 30:
+            return bad, restarts
+        rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
+        restarts += 1
+        audit("dc_restart_again", dc=dc, rebuilt=rebuilt, failing=bad, rc=rc)
+
+
 def v_dc_restart(a, env):
     """Restart one local DC (samba). Used after a partner was rebuilt under the same name:
     samba's replication service keeps Kerberos tickets for the OLD incarnation and fails
@@ -1136,17 +1173,18 @@ def v_dc_restart(a, env):
     # sync_from: the DC the rebuilt one joined through. Set, this is a refresh after a same-name
     # rebuild: pull from it (unless this is it), wait for the DSA aliases and the KCC, then restart.
     synced, expired = [], []
-    src = a.get("sync_from")
-    if src:
-        if not re.match(r"^[A-Za-z0-9-]{1,15}$", src):
-            raise Refused("bad_request", "not a DC name: %r" % src)
-        base = ",".join("DC=" + p for p in conf()["realm"].lower().split("."))
-        # One budget for the whole refresh, below the controller's call timeout (budget_s + 180 s
-        # there): the waits alone used to add up to more than it (review 2026-12-04).
-        t_end = now() + float(a.get("budget_s", 1200))
+    src, rebuilt = a.get("sync_from"), a.get("rebuilt")
+    for n in (src, rebuilt):
+        if n and not re.match(r"^[A-Za-z0-9-]{1,15}$", n):
+            raise Refused("bad_request", "not a DC name: %r" % n)
+    # One budget for the whole refresh, below the controller's call timeout (budget_s + 180 s
+    # there): the waits alone used to add up to more than it (review 2026-12-04).
+    t_end = now() + float(a.get("budget_s", 1200))
 
-        def left(cap):
-            return max(1, min(cap, t_end - now()))
+    def left(cap):
+        return max(1, min(cap, t_end - now()))
+    if src:
+        base = ",".join("DC=" + p for p in conf()["realm"].lower().split("."))
         # pull = False when this IS the DC the rebuilt one joined through (sync_from == dc): it
         # already has the new incarnation's account and DNS records, but its replication service
         # can keep the deleted old DSA in repsFrom like any other partner, so the alias and KCC
@@ -1195,6 +1233,16 @@ def v_dc_restart(a, env):
     rc, out, err = run(["podman", "restart", "-t", "10", dc], timeout=120)
     if rc != 0:
         raise Refused("internal", "restart %s failed: %s" % (dc, (err or out).strip()[-200:]), True)
+    if rebuilt and rebuilt != dc:
+        # ... and verify it: the restarted replication service must accept a sync of every NC it
+        # pulls from the rebuilt DC. S8 s8-19: dc2's service, restarted with clean repsFrom,
+        # refused both DNS NCs from the new dc1 (WERR_FILE_NOT_FOUND, its partner list) while
+        # the same pulls bypassing it (--local) worked, and a second restart cleared it.
+        ok, restarts = verify_pulls(dc, rebuilt, left, int(a.get("restart_tries", 3)))
+        synced.append({"nc": "verify", "rc": 0 if ok is True else 1,
+                       "out": "restarts %d, failing: %s" % (restarts, [] if ok is True else ok)})
+        if ok is not True:
+            expired.append("verify")
     # the restart happens either way (a refresh that waited in vain is still better than none),
     # but the controller is told, and refreshes this partner again later
     audit("dc_restart", dc=dc, reason=a.get("reason", ""), synced=synced, expired=expired)

@@ -338,7 +338,7 @@ class Sim:
         left = []
         for d, h in R["todo"]:
             r3 = call(h, "ha-dc-restart", {"dc": d, "reason": "refresh after %s rebuild" % dc, "sync_from": via,
-                                           "budget_s": REFRESH_BUDGET_S},
+                                           "rebuilt": dc, "budget_s": REFRESH_BUDGET_S},
                       epoch=self.st["epoch"], timeout=REFRESH_BUDGET_S + 180)
             res = r3.get("result") or {}
             log("rebuild_refresh_partner", dc=d, ok=r3.get("ok"), err=r3.get("error"), complete=res.get("complete"),
