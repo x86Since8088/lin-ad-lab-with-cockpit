@@ -5,12 +5,13 @@ on the two-VM testbed (`adl-ha-a`, `adl-ha-b`; realm `HA.TEST.LAB`, dc1+dc2 on A
 every row passes three runs in a row, then the owner reviews this page. **Nothing here has touched the live lab
 (AD.EDT1.LAB).** That still waits on the owner's review.
 
-**Status: three clean passes in a row (5, 6, 7) for S1–S7, S9 and S10, and three clean S8 runs in a row (`s8-10`,
-`s8-11`, `s8-12`).** S8 found four rebuild bugs on the way (F21, F22; PRs #75–#79). A code review of the same period
-found open issues in that rebuild path (§5); fixing them means running S8 again.
+**Status: three clean passes in a row (5, 6, 7) for S1–S7, S9 and S10, and three clean S8 runs in a row on the final
+rebuild code (`s8-23`, `s8-24`, `s8-25`).** S8 found five rebuild bugs on the way (F21–F23; PRs #75–#79, #84), and the
+code review's rebuild-path issues are fixed (F24, PR #81). Ready for the owner's review.
 Every pass started from the snapshot `ha-baseline-bl` (dbcheck-clean on all four DCs, checked by `tb-reset.sh` before
 each pass) with one controller (`flock`, F19). Raw results: `~/.local/state/adl-ha/results/stress-{5,6,7}.jsonl` and
-`s8-{10,11,12}.jsonl` on edt1 (controller events of each S8 run under `sim-archive/`).
+`s8-*.jsonl` on edt1 (controller events of each S8 run under `sim-archive/`; from `s8-18` on, both agents' audit
+logs, state files and DC logs too, under `evidence/`).
 
 ## 1. Passes counted
 
@@ -53,21 +54,27 @@ Notes:
 `run-stress.sh` does not run S8, so it ran separately (`drills.py drill D7|D9 --run s8-N`), each run from a fresh
 `ha-baseline-bl` reset: D7 (class-B seize while the holder's host is gone, then that host returns: dc1 must be held,
 rebuilt, roles home, no duplicate SIDs) and D9 (snapshot-restored dc4 = USN rollback: detected, quarantined, rebuilt,
-nothing lost). Counted runs, all on the PR #79 build (2026-12-04 22:09 → 23:52):
+nothing lost). Counted runs, on the PR #84 build with the PR #85 drill (2026-12-05 08:07 → 09:48):
 
-| Run | D7: held after | healthy after rebuild | users during / after | dup SIDs | D9: detected after | users kept | dup SIDs |
-|---|---|---|---|---|---|---|---|
-| `s8-10` | 18.5 s | 435 s | 5 / 5 | 0 | 120 s | 10/10 | 0 |
-| `s8-11` | 18.4 s | 277 s | 5 / 5 | 0 | 85 s | 10/10 | 0 |
-| `s8-12` | 19.2 s | 730 s | 5 / 5 | 0 | 100 s | 10/10 | 0 |
+| Run | D7: held after | healthy after rebuild | roles on dc1 | users during / after | dup SIDs | D9: detected after | users kept | dup SIDs |
+|---|---|---|---|---|---|---|---|---|
+| `s8-23` | 21.2 s | 725 s | 7/7 at once | 5 / 5 | 0 | 90 s | 10/10 | 0 |
+| `s8-24` | 21.2 s | 441 s | 7/7 at once | 5 / 5 | 0 | 245 s | 10/10 | 0 |
+| `s8-25` | 19.9 s | 441 s | 7/7 at once | 5 / 5 | 0 | 95 s | 10/10 | 0 |
 
-Every D7 ended with all seven roles on dc1 and a completed failback; every D9 rebuilt dc4.
+In every counted run the rebuild itself (remove-dead → rejoin → join verified → every partner refreshed and verified)
+took 2–2½ min with each partner complete in its first round; the rest of "healthy after" is the wait for replication
+to settle plus the 90 s failback hold. D9 detection ranged 85–365 s over all D9 runs that detected (the USN check
+compares with partners once a minute; its spread is not explained further).
 
-Runs that do not count (each found or confirmed a bug; the drills before a fix are void):
+The earlier clean set (`s8-10..12`, PR #79 build) is superseded: the review fixes (PR #81) and F23 (PR #84) changed the
+agent and controller after it.
+
+Runs that do not count (each found or confirmed a bug, or the drill was wrong; the runs before a fix are void):
 
 | Run | Result | Cause | Fixed by |
 |---|---|---|---|
-| `s8-1` | D7, D9 failed | D7: the class-B seize returned not-ok; the evidence was wiped by the next reset (cause **unknown**; every run since keeps its controller events). D9 then ran on the broken testbed | — (not reproduced in 11 later runs) |
+| `s8-1` | D7, D9 failed | D7: the class-B seize returned not-ok; the evidence was wiped by the next reset (cause **unknown**). D9 then ran on the broken testbed | — (not seen again) |
 | `s8-2` | ok | passed by timing (see `s8-3`, `s8-4`) | — |
 | `s8-3` | D7 failed | dc2 kept the old dc1's machine account; dc1↔dc2 denied each other (F21) | PR #75 |
 | `s8-4` | D7 failed | the watchdog stopped dc1 5 s into its rejoin; crash loop (F22) | PR #76 |
@@ -75,6 +82,16 @@ Runs that do not count (each found or confirmed a bug; the drills before a fix a
 | `s8-6` | D7 failed | dc2's replication service kept the old dc1's deleted DSA as partner (F21) | PR #78, then #79 |
 | `s8-7`, `s8-8` | ok | passed on the PR #78 build | — |
 | `s8-9` | D7 failed | same as `s8-6`: the alias wait (#78) was not the cause | PR #79 |
+| `s8-10..12` | ok | clean on the PR #79 build; superseded by PRs #81, #84 | — |
+| `s8-13` | ok | first run on the PR #81 build | — |
+| `s8-14` | D7 failed (drill) | the rebuild started 16 s after A booted and PR #81 clears the flag at the rejoin, so dc1 was held for only 4 s and the 5 s status poll missed it. A's audit shows it held at boot and never started before the rejoin | PR #82 (drill: audit evidence) |
+| `s8-15` | ok | — | — |
+| `s8-16` | D9 failed | the rollback was never flagged and the testbed never recovered; the next reset wiped both agents' state, so the cause is **unknown** (D9 detected in every other run that started from a healthy testbed) | — (evidence capture added: `s8n2.sh`, liveness log) |
+| `s8-17` | D7 failed (drill) | the drill's hard power-off left a NUL-filled line in A's audit; the drill's audit parse stopped at it | PR #83 (drill) |
+| `s8-18` | ok | — | — |
+| `s8-19` | D7 failed | dc2's replication service, restarted with clean repsFrom, refused both DNS NCs from the new dc1 for good (F23) | PR #84 |
+| `s8-20`, `s8-21` | ok | first runs on the PR #84 build | — |
+| `s8-22` | D7 failed (drill) | the failback's transfer was verified from dc3 and dc1 held all seven roles minutes later, but D7 read dc1's local roles once, right after healthy (the DNS partition roles reach dc1's view by replication). Not proven: the drill did not record what it saw | PR #85 (drill: bounded wait, records `roles_first`) — `roles_first` was 7/7 in every run since |
 
 ## 4. Passes that do not count
 
@@ -96,19 +113,15 @@ failure of a pass is the one to read.
   edy through macvlan). No stress row needs one.
 - S7's 500 ms threshold is the proposal from §12 and still needs the owner's agreement.
 - Open owner decisions from the design doc remain open: the witness machine and live DC networking.
-- `s8-1`'s failed class-B seize is unexplained (not reproduced since).
-- A read-only code review of this period (2026-12-04) found issues the drills did not hit. Open, in order:
-  1. A second rebuild flag for the same DC can be ignored: the placement hash has no epoch and USN reasons repeat,
-     so `rejoined.json` (PR #76) still matches.
-  2. The join partner (dc3/dc1) gets none of the PR #75–#79 checks before its own restart.
-  3. The partner refresh starts 60 s after `ha-dc-rejoin` without checking that the join finished.
-  4. Expired bounded waits are not reported to the controller and can exceed its 1500 s call timeout.
-  5. The controller renews no lease while it orchestrates a rebuild (≥ 150 s), so the holder self-fences.
-  6. Older: a USN flag raised while the holder is lost can make every seize fail; a failback that fails after its
-     transfer is never retried.
-  Fixing 1–5 changes the agent and controller, so S8 must pass three runs again afterwards.
+- Two S8 failures are unexplained: `s8-1`'s class-B seize and `s8-16`'s D9 (rollback never flagged). Neither
+  recurred; from `s8-18` on every run keeps both agents' state, so a recurrence will leave evidence.
+- Three D7 failures were drill faults (`s8-14`, `s8-17`, `s8-22`); each drill fix is in the table with the evidence
+  that the system behaved. `s8-22`'s explanation is likely but not proven.
+- The code review of 2026-12-04 (issues 1–6) is addressed in PR #81 (F24). Not changed, judged low risk: `tb-forest.sh`
+  hands the admin password file over the shared root-runner directory with mode 0660; an authfile inside a DC's /tmp
+  is still removed when its command ends after the controller gave up waiting (it is lost only if the container dies
+  first). Also open from the review: the crash-loop hold expires and restarts the DC about every 2 min.
 
 ## 6. Next
 
-Fix the review's open issues (§5) and run S8 three times again, then owner review of this page. Only after that is
-an HA test on the live lab proposed (design §12 exit rule).
+Owner review of this page. Only after that is an HA test on the live lab proposed (design §12 exit rule).

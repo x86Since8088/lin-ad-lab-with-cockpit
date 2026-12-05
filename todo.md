@@ -153,6 +153,9 @@ until the stress program (design §12) passes and the owner reviews the results.
   - 2026-12-04: passes 5, 6, 7 (2026-11-28 → 11-30) clean, 193/193 each; S8 (D7, D9) clean three runs in a row
     (`s8-10..12`) after four rebuild fixes (F21, F22; PRs #75–#79). Results: `docs/design/HA-STRESS-RESULTS.md`.
     Open before owner review: the code review's issues in the rebuild path (results §5), then S8 three times again.
+  - 2026-12-05: review issues fixed (F24, PR #81) and one more rebuild bug found and fixed (F23, PR #84); S8 clean three
+    runs in a row on that build (`s8-23..25`). Two unexplained S8 failures (`s8-1`, `s8-16`) noted. **Waiting on the
+    owner's review of `docs/design/HA-STRESS-RESULTS.md`; no HA test on edt1 before it.**
   - Testbed gap: B's isolated edy has no DNS listener on sh0 (10.31.0.12) and A's DCs cannot reach A's edy (macvlan),
     so testbed DCs have no working forwarder. Not needed by the stress rows; fix with the edy-proxy-go dev session.
 - [ ] **Phase 4: edy controller** (edy-proxy-go session, not this repo; feature requests relayed 2026-11-11 to the
