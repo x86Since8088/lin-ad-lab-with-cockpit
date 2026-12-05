@@ -200,6 +200,28 @@ def dc_auth(vm, dc, cmd, timeout=180):
     return rootjob("adlha-dc-auth", body, vm=vm, timeout=timeout)
 
 
+def dc1_hold_audit(since):
+    """A's agent audit since `since`: dc1 held at boot or stopped for rebuild, and no start of
+    dc1 before its rejoin. None until the rejoin is in the audit (then the verdict is final)."""
+    rc, out, err = rootjob("adlha-audit", "python3 -c 'import json,sys\nfor l in open(\"/var/lib/adlab/ha/audit.log\"):\n"
+                           "    e=json.loads(l)\n    if e[\"t\"] >= %f: print(json.dumps(e))' 2>/dev/null\n" % (since - 5),
+                           vm="adl-ha-a", timeout=60)
+    ev = []
+    for l in out.splitlines():
+        try:
+            ev.append(json.loads(l))
+        except ValueError:
+            pass
+    rejoin = [e["t"] for e in ev if e.get("event") == "dc_rejoin" and e.get("dc") == "dc1"]
+    if not rejoin:
+        return None
+    before = [e for e in ev if e["t"] < rejoin[0]]
+    held = any(e.get("event") == "dc_held" and "dc1" in (e.get("held") or {}) for e in before) or \
+        any(e.get("event") == "dc_stopped_for_rebuild" and e.get("dc") == "dc1" for e in before)
+    started = any(e.get("event") == "dc_start" and e.get("dc") == "dc1" for e in before)
+    return {"audit": "held"} if held and not started else None
+
+
 def gpo_create(vm, dc, name):
     rc, out, err = dc_auth(vm, dc, "samba-tool gpo create %s -H ldap://127.0.0.1" % name)
     return "[exit 0]" in out, out.strip()[-200:]
@@ -352,10 +374,14 @@ def drill(name):
         cb, _ = wait_for(lambda: [e for e in events_since(t0) if e["event"] == "seize_class_b"], 300)
         cb_ok = bool(cb) and cb[-1].get("ok")
         fault("poweron", "adl-ha-a")
-        # dc1 must come up HELD (rebuild flag), then be rebuilt by the controller
+        t_on = now()
+        # dc1 must come up HELD (rebuild flag), then be rebuilt by the controller. Seen either in
+        # A's status (held / rebuild) or, since the rebuild can start seconds after A boots and the
+        # hold can last less than one status poll (s8-14: 4 s), in A's agent audit: the old dc1
+        # was held at boot or stopped for its rebuild, and never started before its rejoin.
         held, t_held = wait_for(lambda: (lambda st: st if st and any(d["name"] == "dc1" and d["state"] in ("held", "rebuild")
                                                                       for d in st["dcs"]) else None)(
-            (ha("adl-ha-a", "ha-status") or {}).get("result")), 300, step=5)
+            (ha("adl-ha-a", "ha-status") or {}).get("result")) or dc1_hold_audit(t_on), 300, step=5)
         rb, t_rb = wait_for(lambda: [e for e in events_since(t0) if e["event"] == "rebuild_rejoin" and e.get("ok")], 900, step=10)
         s, t_back = wait_healthy(1500)
         fin = snapshot()
