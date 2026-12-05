@@ -1004,6 +1004,20 @@ def v_dc_remove_dead(a, env):
     return {"removed": dead}
 
 
+def rebuild_pending(P):
+    """The placement's rebuild flags, minus DCs already rejoined under THIS placement. The
+    controller clears a flag only after the partner refresh (minutes after the rejoin), so
+    without this the watchdog stopped the freshly joining DC 5 s into its join; the half-
+    joined DC then crash-looped and was held for an operator (S8 run s8-4, 2026-12-04).
+    A later placement that flags the DC again has another hash, so it is stopped again."""
+    rebuild = dict((P.get("doc", {}) or {}).get("rebuild") or {})
+    done = jread("rejoined.json", {}) or {}
+    for dc, h in done.items():
+        if h and h == P.get("hash"):
+            rebuild.pop(dc, None)
+    return rebuild
+
+
 def v_dc_rejoin(a, env):
     """Wipe a local DC's state and join it fresh (after ha-dc-remove-dead elsewhere)."""
     c = conf()
@@ -1036,6 +1050,12 @@ def v_dc_rejoin(a, env):
     held = jread("held.json", {}) or {}
     held.pop(dc, None)
     jwrite("held.json", held)
+    rj = jread("rejoined.json", {}) or {}
+    rj[dc] = (jread("placement.json", {}) or {}).get("hash")
+    jwrite("rejoined.json", rj)
+    starts = jread("starts.json", {}) or {}
+    starts.pop(dc, None)        # a fresh incarnation: crash-loop count starts over
+    jwrite("starts.json", starts)
     audit("dc_rejoin", dc=dc, peer=peer)
     return {"rejoining": dc}
 
@@ -1195,7 +1215,7 @@ def supervise(boot_t):
     c = conf()
     T = timers()
     P = jread("placement.json", {}) or {}
-    rebuild = (P.get("doc", {}).get("rebuild") or {})
+    rebuild = rebuild_pending(P)
     last_roles = jread("last_roles.json", {}) or {}
     L = jread("lease.json") or {}
     heard = max(L.get("received_at", 0), P.get("applied_at", 0)) > boot_t
@@ -1273,7 +1293,7 @@ def hold_flagged_running():
             held[dc] = "USN rollback detected: partners ahead %s" % ent["r"].get("partners_ahead")
             jwrite("held.json", held)
             audit("dc_quarantined_usn_rollback", dc=dc)
-    for dc in (P.get("doc", {}).get("rebuild") or {}):
+    for dc in rebuild_pending(P):
         if dc in conf()["dcs"] and container_state(dc) == "running":
             run(["podman", "stop", "-t", "10", dc], timeout=60)
             audit("dc_stopped_for_rebuild", dc=dc)
