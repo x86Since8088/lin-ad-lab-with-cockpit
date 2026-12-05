@@ -4218,5 +4218,160 @@ class TestDnsSettings(Base):
         self.assertFalse(r["dcs"][0]["restart_pending"])
 
 
+DNS_WALK = """### NODE @
+  Name=, Records=1, Children=0
+    NS: dc1.ad.edt1.lab. (flags=600000f0, serial=110, ttl=900)
+  Name=_tcp, Records=0, Children=2
+  Name=dc1, Records=1, Children=0
+    A: 172.15.4.10 (flags=f0, serial=1, ttl=900)
+  Name=DomainDnsZones, Records=1, Children=1
+    A: 172.15.4.10 (flags=f0, serial=1, ttl=900)
+### NODE _tcp
+  Name=, Records=0, Children=0
+  Name=_ldap, Records=1, Children=0
+    SRV: dc1.ad.edt1.lab. (389, 0, 100) (flags=f0, serial=110, ttl=900)
+  Name=_kerberos, Records=1, Children=0
+    SRV: dc1.ad.edt1.lab. (88, 0, 100) (flags=f0, serial=110, ttl=900)
+### NODE DomainDnsZones
+  Name=, Records=1, Children=0
+    A: 172.15.4.10 (flags=f0, serial=1, ttl=900)
+  Name=_tcp, Records=0, Children=1
+### SKIP _tcp.DomainDnsZones
+### TRUNCATED
+"""
+
+
+def _is_walk(a):
+    return "bash" in a and any("### NODE" in x for x in a)
+
+
+class TestDnsTree(Base):
+    """Demo 2026-12-05: the DNS page listed no SRV records (top level only)."""
+
+    def test_parse_joins_names_and_drops_duplicates(self):
+        recs, trunc, skipped = mod.parse_dns_tree(DNS_WALK)
+        srv = sorted((r["name"], r["data"]) for r in recs if r["type"] == "SRV")
+        self.assertEqual(srv, [("_kerberos._tcp", "dc1.ad.edt1.lab. (88, 0, 100)"),
+                               ("_ldap._tcp", "dc1.ad.edt1.lab. (389, 0, 100)")])
+        dz = [r for r in recs if r["name"] == "DomainDnsZones"]
+        self.assertEqual(len(dz), 1)            # listed by @ and by its own query
+        self.assertIn({"name": "@", "type": "NS", "data": "dc1.ad.edt1.lab.", "ttl": 900}, recs)
+        self.assertTrue(trunc)
+        self.assertEqual(skipped, ["_tcp.DomainDnsZones"])
+
+    def test_verb_walks_in_one_exec(self):
+        self.fake.lab_up()
+        self.fake.on(_is_walk, out=DNS_WALK)
+        r = mod.v_dns_records({"zone": "ad.edt1.lab"})
+        self.assertTrue(any(x["type"] == "SRV" for x in r["records"]))
+        self.assertTrue(r["truncated"])
+        walk = self.fake.argv_containing("### NODE")
+        self.assertEqual(len(walk), 1)
+        self.assertIn("zone='ad.edt1.lab'", walk[0][-1])
+        self.assertIn('rm -f "$af"', walk[0][-1])
+
+    def test_zone_is_quoted(self):
+        self.fake.lab_up()
+        self.fake.on(_is_walk, out="### NODE @\n")
+        mod.v_dns_records({"zone": "x'; touch /tmp/p; '"})
+        self.assertIn("zone=" + mod.shq("x'; touch /tmp/p; '") + ";",
+                      self.fake.argv_containing("### NODE")[0][-1])
+
+    def test_failure_at_the_apex_fails(self):
+        self.fake.lab_up()
+        self.fake.on(_is_walk, rc=1, err="no zone")
+        with self.assertRaises(mod.Fail):
+            mod.v_dns_records({"zone": "nope"})
+
+
+def _ctr(name, ip="", create_ip=None, net="static-edt"):
+    cmd = ["podman", "run", "-d", "--name", name] + (["--ip", create_ip] if create_ip else [])
+    return {"Name": name, "NetworkSettings": {"Networks": {net: {"IPAddress": ip}}},
+            "Config": {"CreateCommand": cmd}}
+
+
+class TestClientOnboardIp(Base):
+    """Demo 2026-12-05: client-onboard took an address from the index and hit
+    rdp2's (IPAM error: already allocated)."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = dict(mod.LAB), dict(mod.PRIMARY_LAB)
+        for d in (mod.LAB, mod.PRIMARY_LAB):
+            d.update({"NET": "static-edt", "NET_PREFIX": "172.15.4", "CLIENT_BASE": 20, "CLIENT_COUNT": 10,
+                      "DC_BASE": 10, "DC_COUNT": 5, "RDP_BASE": 30, "RDP_COUNT": 2})
+
+    def tearDown(self):
+        mod.LAB.clear(); mod.LAB.update(self.old[0])
+        mod.PRIMARY_LAB.clear(); mod.PRIMARY_LAB.update(self.old[1])
+        super().tearDown()
+
+    def lab(self, ctrs, missing, a_records=""):
+        self.fake.on(lambda a: a[:2] == ["podman", "inspect"] and "{{.State.Status}}" in a and
+                     any(m in a for m in missing), rc=125, err="no such container")
+        self.fake.on(lambda a: a[:2] == ["podman", "inspect"] and "{{.State.Status}}" in a, out="running\n")
+        self.fake.on(lambda a: "fsmo" in a and "show" in a, out=FSMO_OUT)
+        self.fake.on(lambda a: a[:3] == ["podman", "ps", "-a"], out="\n".join(c["Name"] for c in ctrs) + "\n")
+        self.fake.on(lambda a: a[:2] == ["podman", "inspect"], out=json.dumps(ctrs))
+        self.fake.on(lambda a: "bash" in a and any("dns query" in x for x in a), out=a_records)
+        self.fake.on(lambda a: "edy-domain-install" in a, out="joined")
+
+    def run_ips(self):
+        runs = [a for a, _ in self.fake.calls if a[:2] == ["podman", "run"]]
+        return [a[a.index("--ip") + 1] for a in runs]
+
+    def test_skips_running_stopped_dns_and_reserved(self):
+        # client12 derives .31 (rdp2). client11 was created, never started,
+        # with --ip .32; .20 is a Windows VM's A record; client1-9 stopped
+        # here so .21 is the first free one from CLIENT_BASE.
+        self.lab([_ctr("rdp1", "172.15.4.30"), _ctr("rdp2", "172.15.4.31"),
+                  _ctr("client11", "", "172.15.4.32"), _ctr("client10", "172.15.4.29")],
+                 missing=("client12",),
+                 a_records="  Name=win11client, Records=1, Children=0\n"
+                           "    A: 172.15.4.20 (flags=f0, serial=1, ttl=900)\n")
+        self.fake.on(lambda a: a[:2] == ["podman", "run"], out="id\n")
+        r = mod.v_client_onboard({})
+        self.assertEqual(r["onboarded"], "client12")
+        self.assertEqual(r["ip"], "172.15.4.21")
+        self.assertEqual(self.run_ips(), ["172.15.4.21"])
+
+    def test_index_address_kept_when_free(self):
+        self.lab([_ctr("client10", "172.15.4.29")], missing=("client11", "client14"))
+        used = mod._lab_used_ips()
+        self.assertEqual(mod._free_client_ip(14, used), "172.15.4.33")
+        self.assertNotEqual(mod._free_client_ip(11, used), "172.15.4.30")   # RDP range reserved
+        for ip in ("172.15.4.1", "172.15.4.10", "172.15.4.14", "172.15.4.31", "172.15.4.60"):
+            self.assertIn(ip, used)
+
+    def test_retries_on_ipam_refusal(self):
+        self.lab([], missing=("client11",))
+        seen = []
+        def first_run(a):
+            if a[:2] != ["podman", "run"]:
+                return False
+            seen.append(1)
+            return len(seen) == 1
+        self.fake.rules.insert(0, (first_run, (125, "", "Error: IPAM error: requested ip address "
+                                                       "172.15.4.21 is already allocated")))
+        self.fake.on(lambda a: a[:2] == ["podman", "run"], out="id\n")
+        self.fake.on(lambda a: a[:3] == ["podman", "rm", "-f"], out="")
+        r = mod.v_client_onboard({})
+        ips = self.run_ips()
+        self.assertEqual(len(ips), 2)
+        self.assertNotEqual(ips[0], ips[1])
+        self.assertEqual(r["ip"], ips[1])
+
+    def test_other_run_errors_are_not_retried(self):
+        self.lab([], missing=("client11",))
+        self.fake.on(lambda a: a[:2] == ["podman", "run"], rc=125, err="image not known")
+        with self.assertRaises(mod.Fail):
+            mod.v_client_onboard({})
+        self.assertEqual(len(self.run_ips()), 1)
+
+    def test_full_network(self):
+        with self.assertRaises(mod.Fail):
+            mod._free_client_ip(11, {"172.15.4.%d" % h for h in range(256)})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

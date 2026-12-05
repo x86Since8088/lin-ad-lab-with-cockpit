@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.22.1 - 2026-12-05
+
+Two bugs found while recording the demo.
+
+- **DNS page shows SRV records.** `dns-records` listed only a zone's top
+  level (`samba-tool dns query ZONE @`), so `_tcp`, `_sites`, `DomainDnsZones`
+  and `_msdcs`'s `dc`/`gc`/`pdc` subtrees showed up empty. It now walks the
+  tree breadth-first in one exec (one authfile; ~2 s on the lab, 65 SRV records
+  in `ad.edt1.lab`, 36 in `_msdcs`), names are relative to the zone
+  (`_ldap._tcp`), and the result says `truncated` past 400 nodes.
+- **`client-onboard` no longer collides on an address.** It took the address
+  from the client index, so client11/client12 landed on rdp1/rdp2 (.30/.31)
+  and podman refused ("IPAM error: ... already allocated"). It now keeps the
+  index address only when it is free, else takes the first free one from
+  `CLIENT_BASE`, skipping every container on the network (a stopped one's
+  `--ip` too), the DC/RDP/CA ranges and the zone's A records; on an IPAM
+  refusal it tries the next free address (3 tries).
+
 ## 1.22.0 - 2026-11-23
 
 DNS: **⚙ Settings** opens a fullscreen **DNS server settings** modal.
