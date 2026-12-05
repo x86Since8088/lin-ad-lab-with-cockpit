@@ -136,6 +136,41 @@ class TestRebuildRefresh(Base):
         self.assertEqual(self.calls, [])
 
 
+class TestRejoinNotStopped(Base):
+    """s8-4 (2026-12-04): the watchdog stopped a DC 5 s into its rejoin because the placement
+    still flagged it for rebuild; the half-joined DC crash-looped and was held for an operator."""
+    def setUp(self):
+        super().setUp()
+        self.ran = []
+        self._run = ha.run
+        ha.run = lambda argv, timeout=60, inp=None: (self.ran.append(argv) or (0, "", ""))
+
+    def tearDown(self):
+        ha.run = self._run
+        super().tearDown()
+
+    def flag(self, h):
+        ha.jwrite("placement.json", {"epoch": 4, "hash": h, "doc": {"rebuild": {"dc3": "class-B seized"}}})
+
+    def test_flagged_dc_is_stopped(self):
+        self.flag("h1")
+        ha.hold_flagged_running()
+        self.assertIn(["podman", "stop", "-t", "10", "dc3"], self.ran)
+
+    def test_rejoined_under_this_placement_is_left_running(self):
+        self.flag("h1")
+        ha.jwrite("rejoined.json", {"dc3": "h1"})
+        ha.hold_flagged_running()
+        self.assertEqual(self.ran, [])
+        self.assertEqual(ha.rebuild_pending(ha.jread("placement.json")), {})
+
+    def test_flagged_again_by_a_later_placement_is_stopped(self):
+        ha.jwrite("rejoined.json", {"dc3": "h1"})
+        self.flag("h2")
+        ha.hold_flagged_running()
+        self.assertIn(["podman", "stop", "-t", "10", "dc3"], self.ran)
+
+
 class TestSeize(Base):
     def proof(self, cls="down", **kw):
         p = {"lease": {"host": "adl-ha-a", "epoch": 2}, "takeover": "quorum", "classification": cls}
